@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-07-salt-route",
+  "brand_name": "Salt Route",
+  "product": "Chili crisp",
+  "audience": "Home cooks who want heat without a recipe",
+  "voice": "Direct",
+  "banned_words": ["authentic", "gourmet"],
+  "launch_date": "2026-08-18",
+  "image_count": 3
+}

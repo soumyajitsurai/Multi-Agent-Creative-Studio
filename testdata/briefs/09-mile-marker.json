@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-09-mile-marker",
+  "brand_name": "Mile Marker",
+  "product": "Daily trainer",
+  "audience": "People training for a first 10K",
+  "voice": "Steady",
+  "banned_words": ["elite", "pain-free"],
+  "launch_date": "2026-05-04",
+  "image_count": 2
+}

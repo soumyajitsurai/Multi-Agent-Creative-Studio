@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-08-greenroom",
+  "brand_name": "Greenroom",
+  "product": "Desktop pothos",
+  "audience": "Apartment renters with one sunny window",
+  "voice": "Calm",
+  "banned_words": ["air-purifying", "easy"],
+  "launch_date": "2026-04-22",
+  "image_count": 1
+}

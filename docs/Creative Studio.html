@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Creative Studio</title>
+<style>
+  :root {
+    --paper: #f4f2f5;
+    --ink: #2c2433;
+    --muted: #6f6578;
+    --line: #e3dce8;
+    --plum: #6d3558;
+    --plum-soft: #f3e7ef;
+    --white: #fff;
+    --ok: #2f6b4f;
+    --warn: #8a5a12;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 16px/1.55 system-ui, sans-serif;
+  }
+  a { color: var(--plum); }
+  header.hero {
+    background: var(--ink);
+    color: #fff;
+    padding: 48px 24px 36px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  .wordmark { display: flex; align-items: center; gap: 12px; margin: 0 0 18px; font-weight: 750; letter-spacing: -0.04em; font-size: 28px; }
+  .badge {
+    width: 36px; height: 36px; border-radius: 50%;
+    background: var(--plum); color: #fff;
+    display: grid; place-items: center; font-size: 18px;
+  }
+  .wordmark span { color: #e7b7cc; }
+  header.hero p { max-width: 640px; margin: 0; color: #e6dfe8; }
+  header.hero .meta { margin-top: 16px; color: #b7adbe; font-size: 14px; }
+  nav {
+    position: sticky; top: 0; z-index: 2;
+    background: rgba(244, 242, 245, 0.94);
+    border-bottom: 1px solid var(--line);
+    backdrop-filter: blur(8px);
+  }
+  nav .wrap { display: flex; gap: 14px; overflow-x: auto; padding: 12px 0; font-size: 14px; }
+  nav a { color: var(--ink); text-decoration: none; white-space: nowrap; }
+  nav a:hover { color: var(--plum); }
+  main { padding: 8px 24px 64px; }
+  section { padding-top: 36px; scroll-margin-top: 52px; }
+  h2, h3 { scroll-margin-top: 52px; }
+  h2 { font-size: 26px; letter-spacing: -0.03em; margin: 0 0 8px; }
+  h3 { font-size: 18px; margin: 22px 0 8px; }
+  .lede { color: var(--muted); margin: 0 0 18px; max-width: 720px; }
+  .grid { display: grid; gap: 12px; }
+  .grid.two { grid-template-columns: 1fr 1fr; }
+  .grid.three { grid-template-columns: repeat(3, 1fr); }
+  .card, table {
+    background: var(--white);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+  .card { padding: 16px 18px; }
+  .card h3 { margin-top: 0; }
+  .card p:last-child { margin-bottom: 0; }
+  table { width: 100%; border-collapse: collapse; overflow: hidden; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: 14px; }
+  th { background: var(--plum-soft); font-size: 13px; }
+  tr:last-child td { border-bottom: 0; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    background: var(--white); border: 1px solid var(--line); border-radius: 999px;
+    padding: 6px 12px; font-size: 14px;
+  }
+  .pill strong { color: var(--plum); }
+  .arrow { color: var(--plum); font-weight: 700; }
+  .note {
+    background: var(--plum-soft);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin: 12px 0;
+  }
+  .open { border-left: 4px solid var(--warn); }
+  ul { margin: 8px 0 0; padding-left: 18px; }
+  li + li { margin-top: 4px; }
+  figure.diagram {
+    margin: 0 0 8px;
+    background: var(--white);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 12px 10px;
+  }
+  figure.diagram img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 8px;
+  }
+  figure.diagram figcaption {
+    color: var(--muted);
+    font-size: 14px;
+    margin-top: 8px;
+  }
+  footer { color: var(--muted); font-size: 13px; padding-bottom: 28px; }
+  @media (max-width: 800px) {
+    .grid.two, .grid.three { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <p class="wordmark"><span class="badge">C</span> Creative<span>Studio</span></p>
+    <p>One brief becomes a campaign a person can review: sourced trends, three captions, images, and a dated timeline on a Notion page. Five specialists do the work. Code reads the Critic and decides what happens next.</p>
+    <p class="meta">December 16, 2026 · One FastAPI app, on a laptop and at creative-studio-two-xi.vercel.app · Files under docs/SKIP are not part of this page.</p>
+  </div>
+</header>
+<nav>
+  <div class="wrap">
+    <a href="#problem">Problem</a>
+    <a href="#scope">Scope</a>
+    <a href="#flow">Run</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#guardrails">Guardrails</a>
+    <a href="#contracts">Contracts</a>
+    <a href="#screens">Screens</a>
+    <a href="#tests">Tests</a>
+    <a href="#open">Still open</a>
+  </div>
+</nav>
+<main class="wrap">
+
+<section id="problem">
+  <h2>The problem</h2>
+  <p class="lede">A small brand needs a social campaign and has no marketing team. Research, copy, a picture, a brand check, and a launch plan are days of hand-offs, or one owner doing all of it at night. Creative Studio does those hand-offs in one run.</p>
+  <div class="grid three">
+    <article class="card"><h3>Brand owner</h3><p>Enters the passcode, writes the brief, watches the run, and posts what they like. The audience never touches the app.</p></article>
+    <article class="card"><h3>Reviewer</h3><p>Opens one Notion page marked Needs review. Captions, image, and dates are already on it.</p></article>
+    <article class="card"><h3>Operator</h3><p>Runs the same loop from the website or <code>python -m director</code>, reads the run report, and can skip images while testing.</p></article>
+  </div>
+  <h3>What success would look like</h3>
+  <p class="lede">These are goals for a set of about 12 briefs. They are not measured results.</p>
+  <table>
+    <thead><tr><th>Goal</th><th>Target</th></tr></thead>
+    <tbody>
+      <tr><td>Save time</td><td>Under 3 minutes when a run is approved on round 2. Each specialist call may take up to 300 seconds, so this stays a goal.</td></tr>
+      <tr><td>Stay on brand</td><td>A banned word does not reach the final page. The Critic is asked to catch it. The app does not scan captions itself.</td></tr>
+      <tr><td>Images that fit</td><td>Average image_match of 4 or higher on approved runs. Unmeasured on gpt-4o-mini.</td></tr>
+      <tr><td>Get it right early</td><td>At least 70% approved on round 1 or 2.</td></tr>
+      <tr><td>Never fake a pass</td><td>An invalid Critic reply is never stored as APPROVED. Tests enforce this.</td></tr>
+      <tr><td>Real research</td><td>Every trend has a source link. A failed search invents nothing.</td></tr>
+      <tr><td>Stay cheap</td><td>Under $0.50 for one image. The saved report still stores 0.</td></tr>
+      <tr><td>Fail clearly</td><td>Every run ends with one named outcome.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="scope">
+  <h2>What this release does</h2>
+  <div class="grid two">
+    <article class="card">
+      <h3>In the build</h3>
+      <ul>
+        <li>One brief per run: brand, product, audience, voice, banned words, launch date, image count.</li>
+        <li>3 to 5 sourced trends. Fewer than 3 is a failed search.</li>
+        <li>Exactly 3 captions. A hashtag-only line folds onto the caption above it.</li>
+        <li>Images after the captions pass. The running default is one image.</li>
+        <li>A Critic that can send work back, up to 5 rounds.</li>
+        <li>A dated timeline and one Notion page marked Needs review.</li>
+        <li>A passcode-gated website and the same loop from the command line.</li>
+      </ul>
+    </article>
+    <article class="card">
+      <h3>Left out</h3>
+      <ul>
+        <li>Posting to Instagram or any other network. The owner posts by hand.</li>
+        <li>User accounts, several brands, and a saved brand kit.</li>
+        <li>Video, carousels, ads, and languages other than English.</li>
+        <li>Editing an image by hand.</li>
+        <li>A mobile app.</li>
+        <li>A dollar cost on the run report.</li>
+      </ul>
+    </article>
+  </div>
+</section>
+
+<section id="flow">
+  <h2>How a run moves</h2>
+  <p class="lede">The Director in <code>director/loop.py</code> is the only caller. Specialists do not call each other. The site saves the run after each specialist and calls <code>POST /api/runs/{id}/next</code>.</p>
+  <div class="flow">
+    <span class="pill">Brief</span><span class="arrow">→</span>
+    <span class="pill">Strategist</span><span class="arrow">→</span>
+    <span class="pill">Copywriter</span><span class="arrow">→</span>
+    <span class="pill">Critic</span><span class="arrow">→</span>
+    <span class="pill">Designer</span><span class="arrow">→</span>
+    <span class="pill">Critic</span><span class="arrow">→</span>
+    <span class="pill">Project Manager</span><span class="arrow">→</span>
+    <span class="pill"><strong>Notion</strong></span>
+  </div>
+  <div class="grid two" style="margin-top:14px">
+    <article class="card"><h3>Redo</h3><p><code>copy</code> runs the Copywriter again. <code>image</code> runs the Designer again and leaves the captions. <code>both</code> runs the Copywriter, then the Designer. <code>APPROVED</code> pairs only with <code>none</code>.</p></article>
+    <article class="card"><h3>Cap</h3><p>After round 5 the loop keeps the highest-scoring version, sets <code>MAX_REVISIONS_REACHED</code>, and still asks the Project Manager. If every round rejected the captions, the Designer never runs.</p></article>
+    <article class="card"><h3>Search</h3><p>Tavily is called with a 30 second timeout. A missing key, an HTTP error, or fewer than 3 results with text and a URL returns <code>SEARCH_UNAVAILABLE</code> and empty lists. The Copywriter continues from the brief.</p></article>
+    <article class="card"><h3>Images</h3><p>The prompt names the product, setting, and mood, and bans real faces, other brands' logos, and text. One safer retry, then an empty list. The run keeps the captions and ends <code>IMAGES_MISSING</code> after the Project Manager. <code>--skip-images</code> never calls the Designer.</p></article>
+  </div>
+</section>
+
+<section id="architecture">
+  <h2>Architecture</h2>
+  <p class="lede">One FastAPI app serves the website, the run API, five A2A agents, and the Notion tool. The Director is the only caller. Specialists do not call each other.</p>
+  <figure class="diagram">
+    <img src="Architecture/architecture.png" alt="Creative Studio. A person reaches the website, then the Director. The Director calls the Strategist, Copywriter, Critic, Designer, Review, and Project Manager, and saves the campaign in Postgres. A dashed arrow from the Critic back to the Director is the needs-revision path.">
+    <figcaption>The Director calls each specialist. A needs-revision verdict sends that work back.</figcaption>
+  </figure>
+  <h3>Integrations</h3>
+  <p class="lede">The passcode cookie guards the run routes. The Director calls the agents with the bearer token. OpenAI serves text and images. Tavily serves search. The Blob store holds the pictures. Notion receives the campaign page. The Director saves the campaign in Neon.</p>
+  <figure class="diagram">
+    <img src="Architecture/integration-architecture.png" alt="Integration architecture. Inside Creative Studio: the person sends a cookie to the website, the website calls the Director with /next, and the Director calls the agents with a bearer token. The Director saves the campaign in Neon. Strategist calls Tavily with a search key. Copywriter, Critic, and Designer call OpenAI with an API key. The Designer stores the picture in the Blob store with a blob token. The Project Manager calls the Notion tool, which writes the page with a Notion token.">
+    <figcaption>The browser talks only to this app. Each outside system has its own key.</figcaption>
+  </figure>
+  <h3>Where things live</h3>
+  <table>
+    <thead><tr><th>Piece</th><th>Where</th><th>Calls</th></tr></thead>
+    <tbody>
+      <tr><td>Website</td><td>Next.js static export in <code>web/out</code>, served by FastAPI</td><td><code>POST /api/passcode</code> and <code>/api/runs</code></td></tr>
+      <tr><td>Director</td><td><code>director/loop.py</code> and <code>director/client.py</code></td><td>A2A on the same app</td></tr>
+      <tr><td>Strategist</td><td><code>/a2a/strategist</code></td><td>Tavily <code>https://api.tavily.com</code></td></tr>
+      <tr><td>Copywriter</td><td><code>/a2a/copywriter</code></td><td><code>ChatOpenAI</code> with <code>TEXT_MODEL</code> (<code>gpt-4o-mini</code>)</td></tr>
+      <tr><td>Designer</td><td><code>/a2a/designer</code></td><td>OpenAI image API and Vercel Blob</td></tr>
+      <tr><td>Critic</td><td><code>/a2a/critic</code></td><td><code>ChatOpenAI</code> with <code>TEXT_MODEL</code></td></tr>
+      <tr><td>Project Manager</td><td><code>/a2a/pm</code></td><td>Notion tool at <code>/mcp/</code></td></tr>
+      <tr><td>Run report</td><td><code>.data/runs/</code> on the laptop. <code>/tmp/creative-studio-runs/</code> on Vercel</td><td>Written by the run routes</td></tr>
+      <tr><td>Images</td><td>Public Blob URLs, <code>campaigns/&lt;run_id&gt;/&lt;round&gt;-&lt;n&gt;.png</code></td><td>A retry overwrites the same name</td></tr>
+    </tbody>
+  </table>
+  <p class="lede" style="margin-top:14px">On a laptop the app listens at <code>http://localhost:8000</code>. On Vercel the function is <code>app/main.py</code>, with <code>maxDuration</code> 300, and <code>web/out</code> is included because that folder is gitignored. <code>PUBLIC_URL</code> stays localhost in the local env file. When that value is empty or still points at localhost and <code>VERCEL_URL</code> is set, the app uses the deployment host for calls back to itself. Deployment Protection is on.</p>
+</section>
+
+<section id="guardrails">
+  <h2>Guardrails</h2>
+  <p class="lede">Each check below is in the running code. The persona is the part that owns it.</p>
+  <div class="grid two">
+    <article class="card"><h3>Person</h3><ul><li>The passcode is compared in constant time. A match sets an httpOnly cookie. <code>/api/runs</code> returns 401 without it.</li><li>Cancel sets the run to cancelled. Later steps do not advance it.</li><li>The Notion page opens as Needs review. The app does not post the campaign.</li></ul></article>
+    <article class="card"><h3>Website</h3><ul><li>The browser talks only to this app. Keys stay on the server.</li><li>The brief on the progress screen is read-only.</li></ul></article>
+    <article class="card"><h3>Director</h3><ul><li>The agent order is code. A search result cannot choose the next agent.</li><li>An invalid verdict is never stored as approval. A bad verdict is retried once, then the run ends <code>CRITIC_FORMAT_ERROR</code> and does not spend a round.</li><li>An approval that also asks for a rewrite is rejected immediately.</li><li>The loop stops at 5 rounds and keeps the best version.</li><li>A timeout retries after 2 seconds, then after 5, then ends <code>AGENT_TIMEOUT</code>. A raised error is <code>AGENT_ERROR</code>. A reply in the wrong shape is <code>BAD_REPLY</code>.</li></ul></article>
+    <article class="card"><h3>Strategist</h3><ul><li>Returns 3 to 5 insights, each with text and a URL. The tone comes from the brief.</li><li>A result with no URL is dropped. Fewer than 3 sourced results is <code>SEARCH_UNAVAILABLE</code>.</li></ul></article>
+    <article class="card"><h3>Copywriter</h3><ul><li>Exactly 3 captions. One retry if the count is still wrong.</li><li>Style lives in the skill file: one or two sentences, at most 150 characters before hashtags, three to five hashtags.</li><li>Banned words come from the brief. Round 1 has empty feedback. A redo includes the Critic's feedback.</li></ul></article>
+    <article class="card"><h3>Designer</h3><ul><li>The prompt bans real faces, other brands' logos, and text in the picture.</li><li>The reply is a public link and the prompt, not image bytes.</li><li>The count is <code>IMAGE_COUNT</code>, not the number stored on the brief.</li></ul></article>
+    <article class="card"><h3>Critic</h3><ul><li>Scores tone, banned words, and whether the captions are on topic, plus image match.</li><li>Scores are whole numbers from 1 to 5. A 0 is stored as 1. Feedback is one sentence under 300 characters.</li><li><code>copy</code>, <code>image</code>, <code>both</code>, and <code>none</code> are accepted in any case.</li></ul></article>
+    <article class="card"><h3>Project Manager and Notion</h3><ul><li>The timeline works back from the launch date: prepare images, review captions, schedule posts, publish. Earliest first.</li><li>The title is the brand or product, then the local time.</li><li>A second call reuses a page only when its body contains this run id.</li><li>A Notion failure keeps the timeline and sets <code>NOTION_SYNC_FAILED</code>.</li><li><code>/mcp</code> requires the bearer token. The app will not start when <code>AGENT_TOKEN</code> is empty.</li></ul></article>
+  </div>
+</section>
+
+<section id="contracts">
+  <h2>Contracts and outcomes</h2>
+  <p class="lede">Each specialist receives one JSON object and returns one JSON object. Agent cards are open. A POST needs <code>Authorization: Bearer &lt;AGENT_TOKEN&gt;</code>.</p>
+  <table>
+    <thead><tr><th>Agent</th><th>Reply</th></tr></thead>
+    <tbody>
+      <tr><td>Strategist</td><td>Insights, tone, sources. Or <code>SEARCH_UNAVAILABLE</code> and empty lists.</td></tr>
+      <tr><td>Copywriter</td><td>Exactly 3 caption strings.</td></tr>
+      <tr><td>Designer</td><td><code>images</code> as <code>{url, prompt}</code>. Empty list and <code>error</code> on failure.</td></tr>
+      <tr><td>Critic</td><td><code>verdict</code>, <code>redo</code>, scores <code>on_brief</code>, <code>brand_voice</code>, <code>image_match</code>, and <code>feedback</code>.</td></tr>
+      <tr><td>Project Manager</td><td><code>timeline</code> of task, owner, and due, plus <code>notion_page_url</code> or <code>notion_error</code>.</td></tr>
+    </tbody>
+  </table>
+  <h3>A run ends as one of these</h3>
+  <table>
+    <thead><tr><th>Code</th><th>When</th></tr></thead>
+    <tbody>
+      <tr><td><code>APPROVED</code></td><td>The Critic approves and the image lane is done, or images were skipped.</td></tr>
+      <tr><td><code>MAX_REVISIONS_REACHED</code></td><td>Round 5 ends without approval. The best version is kept. The Project Manager still runs.</td></tr>
+      <tr><td><code>IMAGES_MISSING</code></td><td>The Designer returns no images. The timeline is still requested.</td></tr>
+      <tr><td><code>NOTION_SYNC_FAILED</code></td><td>Notion rejects the page. The timeline is kept.</td></tr>
+      <tr><td><code>CRITIC_FORMAT_ERROR</code></td><td>The verdict is still invalid after one retry. The round is not spent. The Project Manager does not run.</td></tr>
+      <tr><td><code>AGENT_TIMEOUT</code></td><td>A specialist does not answer after retries at 2 seconds and 5 seconds.</td></tr>
+      <tr><td><code>AGENT_ERROR</code></td><td>A specialist raises.</td></tr>
+      <tr><td><code>BAD_REPLY</code></td><td>A reply has the wrong shape.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="screens">
+  <h2>Screens</h2>
+  <p class="lede">One page in <code>web/app/page.tsx</code> holds five screens. The page is soft gray, type is charcoal, cards are white, and the accent is plum <code>#6d3558</code>. The content width is 1080 pixels. Below 800 pixels the two columns stack, brief on top, and the step track scrolls sideways. There is no cancel button. Cancel exists on <code>POST /api/runs/{id}/cancel</code> only.</p>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-chrome.png" alt="Top bar. A plum circle with a white C, then Creative Studio, and a Locked pill on the right.">
+    <figcaption>Every screen uses this top bar. The wordmark is a plum circle with a white C.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Screen</th><th>Pill</th><th>Dot</th></tr></thead>
+    <tbody>
+      <tr><td>Passcode</td><td>Locked</td><td>Gray</td></tr>
+      <tr><td>New campaign</td><td>Ready</td><td>Plum</td></tr>
+      <tr><td>Progress</td><td>Running</td><td>Plum</td></tr>
+      <tr><td>Results</td><td>The outcome, or Done</td><td>Plum only when the outcome is APPROVED</td></tr>
+      <tr><td>Past runs</td><td>Archive</td><td>Gray</td></tr>
+    </tbody>
+  </table>
+
+  <h3>1. Passcode</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-passcode.png" alt="Passcode screen. A centered card asks for the passcode, shows that the passcode was refused, and has a Continue button. The pill says Locked.">
+    <figcaption>A centered card, about 420 pixels wide. A refused passcode stays here. A match opens New campaign.</figcaption>
+  </figure>
+
+  <h3>2. New campaign</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-campaign.png" alt="New campaign screen. The brief form is on the left and an empty campaign panel is on the right. The pill says Ready.">
+    <figcaption>The left column is about 360 pixels. Audience is a text area. Images is 1, 2, or 3 and starts at 1. Start opens Progress. A failed create stays here.</figcaption>
+  </figure>
+
+  <h3>3. Progress</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-progress.png" alt="Progress screen for round 2. Strategist and Copywriter are done, Designer is working, and Critic and Project Manager are waiting. The pill says Running.">
+    <figcaption>The brief is read-only. A step is waiting (empty, gray), working (plum ring), or done (filled plum). A failed step stays on this screen.</figcaption>
+  </figure>
+
+  <h3>4. Results</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-results.png" alt="Results screen for Harbor Coffee. Locked brief and scores on the left. Image, captions, and trends on the right. The pill says APPROVED.">
+    <figcaption>Scores show only when the verdict has them. Open in Notion is disabled when there is no page. Empty pieces say "None yet." Copy changes to Copied.</figcaption>
+  </figure>
+
+  <h3>5. Past runs</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-archive.png" alt="Past runs screen. A centered card lists Harbor Coffee, Northwind Tea, and Rivermark Cola. The pill says Archive.">
+    <figcaption>A centered card, about 720 pixels. Each row is brand, outcome, and cost. A row opens that run on Results. An empty archive says "No runs yet."</figcaption>
+  </figure>
+
+  <h3>How the screens connect</h3>
+  <figure class="diagram">
+    <img src="UI-UX/wireframe-flow.png" alt="Screen flow. Passcode continues to New campaign, which starts Progress, which finishes at Results. Past runs opens from New campaign and Results. Edit and rerun returns to New campaign.">
+    <figcaption>A refused passcode stays on Passcode. A run that cannot start stays on New campaign. A run that cannot continue stays on Progress.</figcaption>
+  </figure>
+</section>
+
+<section id="tests">
+  <h2>Tests and live runs</h2>
+  <p class="lede">From the project folder: <code>env -u OPENAI_API_KEY python -m pytest -q</code>. The suite uses fakes. It does not call OpenAI, Tavily, Blob, or Notion. A timeout test does not sleep.</p>
+  <div class="grid two">
+    <article class="card"><h3>What the suite checks</h3><ul>
+      <li>Health, open agent cards, a missing agent token, and 401 without the bearer token or the passcode cookie.</li>
+      <li>The verdict contract, including a fenced object, a score of 0, feedback notes, and an approval that also asks for a rewrite.</li>
+      <li>Three captions with the banned word in the prompt. A redo includes the Critic's feedback.</li>
+      <li>Sourced insights, and an HTTP 500 from search.</li>
+      <li>The image prompt bans, a public link instead of bytes, and one safer retry.</li>
+      <li>One revision then approval. Five rejections skip the Designer. An image redo leaves the captions. Search failure still reaches the Copywriter.</li>
+      <li>Each named failure is written on the run file. The Notion page is reused only for the same run id.</li>
+    </ul></article>
+    <article class="card"><h3>Live campaigns</h3><p>Harbor Coffee, Northwind Tea, and Rivermark Cola were run on December 15 with the real models, search, images, Blob, and Notion. Those runs produced the 15 fixes in <code>docs/issues.md</code>, including caption line-folding, the 300 second wait, the Notion page shape, and the verdict rules.</p><p>The suite does not score caption quality, image fit, or dollar cost.</p></article>
+  </div>
+</section>
+
+<section id="open">
+  <h2>Still open</h2>
+  <div class="grid">
+    <article class="card open"><h3>Cost stays 0</h3><p>The report has a cost field. None of the five agents return one, so Past runs cannot show what the image call spent.</p></article>
+    <article class="card open"><h3>Five revisions can skip the image</h3><p>If the Critic rejects the captions on all five rounds, the Designer does not run. The best captions are kept and the Project Manager still writes the page.</p></article>
+    <article class="card open"><h3>Runs on Vercel do not survive a new instance</h3><p>The JSON file is under <code>/tmp</code> on that function instance. A later step on a new instance cannot find it. Images stay in Blob and the page stays in Notion.</p></article>
+    <article class="card open"><h3>The form's image count is not the count that is generated</h3><p>The brief stores 1, 2, or 3. The Designer reads <code>IMAGE_COUNT</code> from the environment. The example file sets it to 1.</p></article>
+    <article class="card open"><h3>The image score is unmeasured</h3><p><code>image_match</code> is stored. No run set has checked whether that score on gpt-4o-mini matches a person's judgment.</p></article>
+  </div>
+</section>
+
+<section>
+  <h2>How to run it</h2>
+  <div class="card">
+    <p>Python 3.12 from Homebrew or python.org. Not Anaconda. Fill <code>.env</code> from <code>.env.example</code>. The app refuses to start when <code>AGENT_TOKEN</code> is empty.</p>
+    <p><code>uvicorn app.main:app --host 127.0.0.1 --port 8000</code></p>
+    <p><code>python -m director --skip-images brief.json</code></p>
+    <p>Build the site once with <code>npm run build</code> inside <code>web/</code>. On Vercel, <code>web/out</code> must exist before a deploy because FastAPI serves that folder and it is gitignored. The live address is <a href="https://creative-studio-two-xi.vercel.app">creative-studio-two-xi.vercel.app</a>. A deployment from before the runtime settings were added still returns 500.</p>
+    <p>Setting names only: <code>OPENAI_API_KEY</code>, <code>TEXT_MODEL</code>, <code>IMAGE_MODEL</code>, <code>IMAGE_QUALITY</code>, <code>IMAGE_COUNT</code>, <code>SEARCH_API_KEY</code>, <code>BLOB_READ_WRITE_TOKEN</code>, <code>NOTION_TOKEN</code>, <code>NOTION_PARENT_PAGE_ID</code>, <code>AGENT_TOKEN</code>, <code>APP_PASSCODE</code>, <code>PUBLIC_URL</code>.</p>
+  </div>
+  <h3>Source of this page</h3>
+  <p class="lede">The README, the business and product requirements, the high-level design, the Vercel playbook, the testing notes, the wireframes, the interface notes, the issue list, and the application code. Practice prompts 1 through 34 are in the app. Prompt 35, the secret scan, has not been run.</p>
+</section>
+
+<footer class="wrap">Creative Studio · December 16, 2026</footer>
+</main>
+</body>
+</html>

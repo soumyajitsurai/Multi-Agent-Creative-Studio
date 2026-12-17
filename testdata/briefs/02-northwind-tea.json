@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-02-northwind-tea",
+  "brand_name": "Northwind Tea",
+  "product": "Smoked earl grey",
+  "audience": "Readers who make one careful cup at night",
+  "voice": "Quiet",
+  "banned_words": ["detox", "miracle"],
+  "launch_date": "2027-01-06",
+  "image_count": 1
+}

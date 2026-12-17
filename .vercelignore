@@ -1,0 +1,12 @@
+.venv
+.inspect-venv
+.env
+.env.*
+.data
+.git
+__pycache__
+.pytest_cache
+node_modules
+web/node_modules
+web/.next
+*.pyc

@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-16-inkwell",
+  "brand_name": "Inkwell",
+  "product": "Pocket notebook",
+  "audience": "Students who take notes by hand",
+  "voice": "Spare",
+  "banned_words": ["productivity", "hack"],
+  "launch_date": "2026-08-24",
+  "image_count": 3
+}

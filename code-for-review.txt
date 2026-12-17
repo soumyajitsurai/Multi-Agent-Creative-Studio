@@ -1,0 +1,5965 @@
+===== .env.example
+TEXT_MODEL=gpt-4o-mini
+IMAGE_COUNT=1
+PUBLIC_URL=http://localhost:8000
+OPENAI_API_KEY=
+IMAGE_MODEL=gpt-image-2.6-sunburst
+IMAGE_QUALITY=high
+SEARCH_API_KEY=
+BLOB_READ_WRITE_TOKEN=
+NOTION_TOKEN=
+NOTION_PARENT_PAGE_ID=
+AGENT_TOKEN=
+APP_PASSCODE=
+DATABASE_URL=
+
+===== agents/copywriter/graph.py
+import os
+from pathlib import Path
+from typing import TypedDict
+
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, START, StateGraph
+from starlette.responses import JSONResponse
+
+from common.cost import text_cost
+
+SKILL_PATH = Path(__file__).parent / "skills" / "instagram-copywriting" / "SKILL.md"
+
+
+class State(TypedDict):
+    run_id: str
+    round: int
+    brief: dict
+    insights: list
+    tone: str
+    feedback: str
+    captions: list[str]
+    cost: float
+
+
+def prompt_for(state: State, skill: str) -> str:
+    feedback = "" if state["round"] == 1 else state["feedback"]
+    lines = [
+        skill,
+        f"run_id: {state['run_id']}",
+        f"round: {state['round']}",
+        f"brief: {state['brief']}",
+        f"insights: {state['insights']}",
+        f"tone: {state['tone']}",
+        "Return exactly 3 captions, one per line.",
+    ]
+    if feedback:
+        lines.append(f"Feedback: {feedback}")
+        lines.append("Change only that.")
+    return "\n".join(lines)
+
+
+def _hashtags_only(line: str) -> bool:
+    parts = line.split()
+    return bool(parts) and all(part.startswith("#") for part in parts)
+
+
+def captions_from(text: str) -> list[str]:
+    captions = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if captions and _hashtags_only(line):
+            captions[-1] = f"{captions[-1]} {line}"
+        else:
+            captions.append(line)
+    if len(captions) != 3:
+        raise ValueError("expected exactly 3 captions")
+    return captions
+
+
+def write(state: State) -> dict:
+    skill = SKILL_PATH.read_text()
+    model = ChatOpenAI(model=os.environ["TEXT_MODEL"])
+    prompt = prompt_for(state, skill)
+    reply = model.invoke(prompt)
+    spent = text_cost(reply)
+    try:
+        captions = captions_from(reply.content)
+    except ValueError as exc:
+        retry = model.invoke(
+            f"{prompt}\nThe previous reply failed: {exc}\nReturn exactly 3 captions, one per line, and nothing else."
+        )
+        spent += text_cost(retry)
+        captions = captions_from(retry.content)
+    return {"captions": captions, "cost": spent}
+
+
+def build_graph():
+    graph = StateGraph(State)
+    graph.add_node("write", write)
+    graph.add_edge(START, "write")
+    graph.add_edge("write", END)
+    return graph.compile()
+
+
+chain = build_graph()
+
+
+async def copywriter_post(request):
+    body = await request.json()
+    result = chain.invoke(
+        {
+            "run_id": body["run_id"],
+            "round": body["round"],
+            "brief": body["brief"],
+            "insights": body.get("insights", []),
+            "tone": body.get("tone", ""),
+            "feedback": body.get("feedback", ""),
+            "captions": [],
+            "cost": 0,
+        }
+    )
+    return JSONResponse(
+        {"agent": "copywriter", "captions": result["captions"], "cost": result.get("cost") or 0}
+    )
+
+===== agents/copywriter/skills/instagram-copywriting/SKILL.md
+# Instagram copywriting
+
+Write exactly three captions. Each caption stands on its own.
+
+## Caption length
+
+- One or two sentences.
+- At most 150 characters, not counting hashtags.
+- Lead with the product. The first line must make sense on its own.
+
+## Hashtags
+
+- Put three to five hashtags on the last line.
+- Each hashtag is one word or phrase with no spaces, starting with #.
+- Use tags that name the product, the audience, or the mood.
+- Do not repeat a hashtag inside one caption.
+
+## Tone
+
+- Sound like a person talking to the audience named in the brief.
+- Match the voice named in the brief.
+- Stay specific to this product. Do not use filler praise.
+- Keep the mood warm and confident.
+
+===== agents/critic/graph.py
+import os
+from typing import TypedDict
+
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, START, StateGraph
+from starlette.responses import JSONResponse
+
+from common.contract import CriticFormatError, parse_verdict
+from common.cost import text_cost
+
+
+class State(TypedDict):
+    run_id: str
+    round: int
+    brief: dict
+    captions: list[str]
+    images: list
+    verdict: dict
+    error: str
+    cost: float
+
+
+def prompt_for(state: State) -> str:
+    return "\n".join(
+        [
+            "Score the captions.",
+            "Score tone, banned words, and whether the captions are on topic.",
+            "Return one verdict JSON object with verdict, redo, scores.on_brief, scores.brand_voice, scores.image_match, and feedback.",
+            "Each score is a whole number from 1 to 5. If there is no image, set image_match to 1.",
+            "feedback is one sentence, not an object.",
+            "This review decides whether the run is ready for the project manager.",
+            "If the work is ready, verdict is APPROVED and redo is none. If it needs a rewrite, verdict is NEEDS_REVISION and redo is copy, image, or both.",
+            "redo must be exactly one of these words: copy, image, both, none.",
+            f"run_id: {state['run_id']}",
+            f"round: {state['round']}",
+            f"brief: {state['brief']}",
+            f"captions: {state['captions']}",
+            f"images: {state['images']}",
+        ]
+    )
+
+
+def _failure_message(exc: CriticFormatError) -> str:
+    text = str(exc)
+    if "APPROVED allows redo none only" in text:
+        return "The critic approved the work and also asked for a rewrite."
+    if "none is allowed only with APPROVED" in text:
+        return "The critic skipped a rewrite without approving the work."
+    if text in {"verdict text has no JSON object", "verdict text is not JSON"}:
+        return "The critic reply is not valid JSON."
+    if "validation error" in text.lower() or "pydantic.dev" in text:
+        return "The critic reply does not match the verdict."
+    return text
+
+
+def score(state: State) -> dict:
+    model = ChatOpenAI(model=os.environ["TEXT_MODEL"])
+    prompt = prompt_for(state)
+    reply = model.invoke(prompt)
+    spent = text_cost(reply)
+    try:
+        verdict = parse_verdict(reply.content)
+    except CriticFormatError as exc:
+        if "APPROVED allows redo none only" in str(exc):
+            return {"error": _failure_message(exc), "cost": spent}
+        retry = model.invoke(f"{prompt}\nThe previous reply failed: {exc}")
+        spent += text_cost(retry)
+        try:
+            verdict = parse_verdict(retry.content)
+        except CriticFormatError as retry_exc:
+            return {"error": _failure_message(retry_exc), "cost": spent}
+    if verdict.verdict == "APPROVED" and verdict.redo != "none":
+        return {"error": "The critic approved the work and also asked for a rewrite.", "cost": spent}
+    return {"verdict": verdict.model_dump(), "error": "", "cost": spent}
+
+
+def build_graph():
+    graph = StateGraph(State)
+    graph.add_node("score", score)
+    graph.add_edge(START, "score")
+    graph.add_edge("score", END)
+    return graph.compile()
+
+
+chain = build_graph()
+
+
+async def critic_post(request):
+    body = await request.json()
+    result = chain.invoke(
+        {
+            "run_id": body["run_id"],
+            "round": body["round"],
+            "brief": body["brief"],
+            "captions": body.get("captions", []),
+            "images": body.get("images", []),
+            "verdict": {},
+            "error": "",
+            "cost": 0,
+        }
+    )
+    spent = result.get("cost") or 0
+    if result.get("error"):
+        return JSONResponse({"agent": "critic", "error": result["error"], "cost": spent})
+    return JSONResponse({"agent": "critic", "verdict": result["verdict"], "cost": spent})
+
+===== agents/designer/graph.py
+import base64
+import os
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from openai import OpenAI
+from starlette.responses import JSONResponse
+from vercel import blob
+
+from common.cost import image_cost
+
+SAFER = "Safer retry: a plain product photo, no people, no faces, no logos, and no text."
+
+
+class State(TypedDict, total=False):
+    run_id: str
+    round: int
+    brief: dict
+    captions: list[str]
+    feedback: str
+    prompt: str
+    images: list
+    error: str
+    cost: float
+
+
+def image_prompt(state: State) -> dict:
+    brief = state.get("brief") or {}
+    product = str(brief.get("product", "")).strip()
+    setting = str(brief.get("audience", "")).strip()
+    mood = str(brief.get("voice", "")).strip()
+    captions = [caption.strip() for caption in state.get("captions") or [] if str(caption).strip()]
+    lines = [
+        f"Product: {product}.",
+        f"Setting: {setting}.",
+        f"Mood: {mood}.",
+        "Approved captions: " + " ".join(captions) + ".",
+        "No real faces.",
+        "No other brands' logos.",
+        "No text in the picture.",
+    ]
+    return {"prompt": " ".join(lines)}
+
+
+def _pictures(prompt: str) -> tuple[list[bytes], float]:
+    response = OpenAI().images.generate(
+        model=os.environ["IMAGE_MODEL"],
+        prompt=prompt,
+        n=int(os.environ["IMAGE_COUNT"]),
+        quality=os.environ["IMAGE_QUALITY"],
+        output_format="png",
+    )
+    pictures = []
+    for item in response.data or []:
+        if not item.b64_json:
+            raise ValueError("image response has no bytes")
+        pictures.append(base64.b64decode(item.b64_json))
+    if len(pictures) != int(os.environ["IMAGE_COUNT"]):
+        raise ValueError("image count mismatch")
+    return pictures, image_cost(response)
+
+
+async def render(state: State) -> dict:
+    prompt = state["prompt"]
+    last_error = "image generation failed"
+    spent = 0.0
+    for attempt in range(2):
+        text = prompt if attempt == 0 else f"{prompt} {SAFER}"
+        try:
+            pictures, attempt_cost = _pictures(text)
+            spent += attempt_cost
+            images = []
+            for index, image_bytes in enumerate(pictures, start=1):
+                uploaded = await blob.put_blob(
+                    f"campaigns/{state['run_id']}/{state['round']}-{index}.png",
+                    image_bytes,
+                    access="public",
+                    content_type="image/png",
+                    allow_overwrite=True,
+                )
+                images.append({"url": uploaded.url, "prompt": text})
+            return {"images": images, "cost": spent}
+        except Exception:
+            last_error = "image generation failed"
+    return {"images": [], "error": last_error, "cost": spent}
+
+
+def build_graph():
+    graph = StateGraph(State)
+    graph.add_node("prompt", image_prompt)
+    graph.add_node("render", render)
+    graph.add_edge(START, "prompt")
+    graph.add_edge("prompt", "render")
+    graph.add_edge("render", END)
+    return graph.compile()
+
+
+chain = build_graph()
+
+
+async def designer_post(request):
+    body = await request.json()
+    result = await chain.ainvoke(
+        {
+            "run_id": body["run_id"],
+            "round": body["round"],
+            "brief": body.get("brief") or {},
+            "captions": body.get("captions") or [],
+            "feedback": body.get("feedback") or "",
+        }
+    )
+    reply = {
+        "agent": "designer",
+        "images": result.get("images") or [],
+        "cost": result.get("cost") or 0,
+    }
+    if result.get("error"):
+        reply["images"] = []
+        reply["error"] = result["error"]
+    return JSONResponse(reply)
+
+===== agents/pm/graph.py
+import json
+import os
+from datetime import date, datetime, timedelta
+from typing import TypedDict
+
+from fastmcp import Client
+from langgraph.graph import END, START, StateGraph
+from starlette.responses import JSONResponse
+
+from common.public_url import public_base
+
+_STEPS = (
+    (0, "Publish the campaign", "brand"),
+    (2, "Schedule the posts", "brand"),
+    (5, "Review the captions", "brand"),
+    (7, "Prepare the images", "brand"),
+)
+
+
+class State(TypedDict):
+    run_id: str
+    brief: dict
+    captions: list
+    images: list
+    launch_date: str
+    created_at: str
+    timeline: list
+    notion_page_url: str
+    notion_error: str
+
+
+def campaign_title(brief: dict, created_at: str) -> str:
+    name = brief.get("brand_name") or brief.get("product") or "Campaign"
+    when = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        moment = datetime.fromisoformat(when).astimezone()
+        stamp = moment.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        stamp = when
+    return f"{name} — {stamp}"
+
+
+def timeline_from(launch_date: str) -> list[dict]:
+    launch = date.fromisoformat(launch_date)
+    items = [
+        {
+            "task": task,
+            "owner": owner,
+            "due": (launch - timedelta(days=days_before)).isoformat(),
+        }
+        for days_before, task, owner in _STEPS
+    ]
+    return sorted(items, key=lambda item: item["due"])
+
+
+def _image_urls(images: list) -> list[str]:
+    urls = []
+    for image in images:
+        if isinstance(image, str):
+            urls.append(image)
+        elif isinstance(image, dict) and image.get("pathname"):
+            urls.append(image["pathname"])
+        elif isinstance(image, dict) and image.get("url"):
+            urls.append(image["url"])
+    return urls
+
+
+def mcp_url() -> str:
+    return f"{public_base()}/mcp/"
+
+
+def _tool_result(result) -> dict:
+    if isinstance(result, dict):
+        return result
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+async def save_page(state: State, timeline: list[dict]) -> dict:
+    brief = state["brief"]
+    title = campaign_title(brief, state.get("created_at", ""))
+    arguments = {
+        "title": title,
+        "brief": json.dumps(brief),
+        "captions": state["captions"],
+        "image_urls": _image_urls(state["images"]),
+        "timeline": timeline,
+        "run_id": state["run_id"],
+    }
+    try:
+        async with Client(mcp_url(), auth=os.environ["AGENT_TOKEN"]) as client:
+            result = _tool_result(await client.call_tool("create_campaign_page", arguments))
+    except Exception as exc:
+        return {"notion_error": str(exc)}
+    if not isinstance(result, dict):
+        return {"notion_error": "Notion returned no page url"}
+    if result.get("error"):
+        return {"notion_error": result["error"]}
+    if result.get("page_url"):
+        return {"notion_page_url": result["page_url"]}
+    return {"notion_error": "Notion returned no page url"}
+
+
+async def plan(state: State) -> dict:
+    timeline = timeline_from(state["launch_date"])
+    saved = await save_page(state, timeline)
+    return {"timeline": timeline, **saved}
+
+
+def build_graph():
+    graph = StateGraph(State)
+    graph.add_node("plan", plan)
+    graph.add_edge(START, "plan")
+    graph.add_edge("plan", END)
+    return graph.compile()
+
+
+chain = build_graph()
+
+
+async def pm_post(request):
+    body = await request.json()
+    brief = body.get("brief") or {}
+    result = await chain.ainvoke(
+        {
+            "run_id": body["run_id"],
+            "brief": brief,
+            "captions": body.get("captions", []),
+            "images": body.get("images", []),
+            "launch_date": body.get("launch_date") or brief.get("launch_date", ""),
+            "created_at": body.get("created_at") or "",
+            "timeline": [],
+            "notion_page_url": "",
+            "notion_error": "",
+        }
+    )
+    reply = {"agent": "pm", "timeline": result["timeline"], "cost": 0}
+    if result.get("notion_error"):
+        reply["notion_error"] = result["notion_error"]
+    else:
+        reply["notion_page_url"] = result["notion_page_url"]
+    return JSONResponse(reply)
+
+===== agents/strategist/graph.py
+import os
+from typing import TypedDict
+
+import httpx
+from langgraph.graph import END, START, StateGraph
+from starlette.responses import JSONResponse
+
+TAVILY_URL = "https://api.tavily.com"
+
+
+class State(TypedDict, total=False):
+    run_id: str
+    brief: dict
+    insights: list
+    sources: list
+    tone: str
+    status: str
+
+
+def _unavailable() -> dict:
+    return {
+        "status": "SEARCH_UNAVAILABLE",
+        "insights": [],
+        "sources": [],
+        "tone": "",
+    }
+
+
+def _query(brief: dict) -> str:
+    parts = [
+        brief.get("brand_name") or brief.get("brand") or "",
+        brief.get("product") or "",
+        brief.get("audience") or "",
+    ]
+    return " ".join(str(part).strip() for part in parts if str(part).strip())
+
+
+def _insights(results: list) -> list[dict]:
+    found = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        text = str(item.get("title") or item.get("content") or "").strip()
+        if not url or not text:
+            continue
+        found.append({"text": text, "url": url})
+        if len(found) == 5:
+            break
+    return found
+
+
+def research(state: State) -> dict:
+    brief = state.get("brief") or {}
+    query = _query(brief)
+    key = os.environ.get("SEARCH_API_KEY", "")
+    if not query or not key:
+        return _unavailable()
+    try:
+        with httpx.Client(
+            base_url=TAVILY_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=30,
+        ) as client:
+            response = client.post("/search", json={"query": query, "max_results": 5})
+    except httpx.HTTPError:
+        return _unavailable()
+    if response.status_code >= 400:
+        return _unavailable()
+    try:
+        results = response.json().get("results") or []
+    except ValueError:
+        return _unavailable()
+    insights = _insights(results)
+    if len(insights) < 3:
+        return _unavailable()
+    return {
+        "insights": insights,
+        "sources": [item["url"] for item in insights],
+        "tone": str(brief.get("voice") or "").strip(),
+        "status": "",
+    }
+
+
+def build_graph():
+    graph = StateGraph(State)
+    graph.add_node("research", research)
+    graph.add_edge(START, "research")
+    graph.add_edge("research", END)
+    return graph.compile()
+
+
+chain = build_graph()
+
+
+async def strategist_post(request):
+    body = await request.json()
+    result = chain.invoke(
+        {
+            "run_id": body.get("run_id", ""),
+            "brief": body.get("brief") or {},
+        }
+    )
+    reply = {
+        "agent": "strategist",
+        "insights": result.get("insights") or [],
+        "sources": result.get("sources") or [],
+        "tone": result.get("tone") or "",
+    }
+    if result.get("status") == "SEARCH_UNAVAILABLE":
+        reply["status"] = "SEARCH_UNAVAILABLE"
+        reply["insights"] = []
+        reply["sources"] = []
+        reply["tone"] = ""
+    reply["cost"] = 0
+    return JSONResponse(reply)
+
+===== app/main.py
+import hashlib
+from contextlib import asynccontextmanager
+
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+from starlette.staticfiles import NotModifiedResponse
+
+from app.runs import router as runs_router
+from app.smoke import AGENTS, smoke_app
+from common.auth import PASSCODE_COOKIE, AgentTokenMiddleware, passcode_matches, require_agent_token
+from notion.server import mcp
+
+mcp_app = mcp.http_app(path="/", stateless_http=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    require_agent_token()
+    async with mcp_app.router.lifespan_context(mcp_app):
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(AgentTokenMiddleware)
+app.include_router(runs_router)
+app.mount("/mcp", mcp_app)
+for _slug, _name in AGENTS:
+    app.mount(f"/a2a/{_slug}", smoke_app(_slug, _name))
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/api/passcode")
+async def submit_passcode(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = None
+    given = ""
+    if isinstance(payload, dict):
+        given = str(payload.get("passcode", ""))
+    elif isinstance(payload, str):
+        given = payload
+    if not passcode_matches(given):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    response = JSONResponse({"ok": True})
+    response.set_cookie(PASSCODE_COOKIE, given, httponly=True, samesite="lax", path="/")
+    return response
+
+
+class SiteFiles(StaticFiles):
+    """HTML must not answer 304 from the deploy package's frozen file date."""
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
+        if str(full_path).endswith(".html"):
+            body = Path(full_path).read_bytes()
+            response.headers["cache-control"] = "no-cache"
+            response.headers["etag"] = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
+            del response.headers["last-modified"]
+        headers = Headers(scope=scope)
+        if self.is_not_modified(response.headers, headers):
+            return NotModifiedResponse(response.headers)
+        return response
+
+
+_web_out = Path(__file__).resolve().parents[1] / "web" / "out"
+if _web_out.is_dir():
+    app.mount("/", SiteFiles(directory=_web_out, html=True), name="site")
+
+===== app/runs.py
+import copy
+import json
+import os
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+from starlette.responses import RedirectResponse, Response
+from vercel.blob.errors import BlobNotFoundError
+
+from director.loop import ROUND_CAP, advance, caption_banned_word, new_work
+
+RUNS = (
+    Path("/tmp/creative-studio-runs")
+    if os.environ.get("VERCEL")
+    else Path(__file__).resolve().parents[1] / ".data" / "runs"
+)
+RUN_PREFIX = "runs/"
+router = APIRouter()
+
+
+def _use_blob() -> bool:
+    return False
+
+
+def _use_db() -> bool:
+    return bool(os.environ.get("DATABASE_URL", "").strip())
+
+
+_schema_ready = False
+
+_CREATE_RUNS = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id text PRIMARY KEY,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    body jsonb NOT NULL
+)
+"""
+
+_UPSERT_RUN = """
+INSERT INTO runs (run_id, updated_at, body)
+VALUES (%s, now(), %s::jsonb)
+ON CONFLICT (run_id) DO UPDATE
+SET updated_at = now(), body = EXCLUDED.body
+"""
+
+_CREATE_CAMPAIGN_COST = """
+CREATE TABLE IF NOT EXISTS campaign_cost (
+    run_id text PRIMARY KEY,
+    cost numeric NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+
+_UPSERT_CAMPAIGN_COST = """
+INSERT INTO campaign_cost (run_id, cost, updated_at)
+VALUES (%s, %s, now())
+ON CONFLICT (run_id) DO UPDATE
+SET cost = EXCLUDED.cost, updated_at = now()
+"""
+
+
+async def _connect():
+    import psycopg
+
+    return await psycopg.AsyncConnection.connect(
+        os.environ["DATABASE_URL"],
+        autocommit=True,
+        connect_timeout=30,
+        prepare_threshold=None,
+    )
+
+
+async def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    await conn.execute(_CREATE_RUNS)
+    await conn.execute(_CREATE_CAMPAIGN_COST)
+    _schema_ready = True
+
+
+def _body(value):
+    if isinstance(value, str):
+        return json.loads(value)
+    return value
+
+
+async def _db_load(run_id: str) -> dict:
+    async with await _connect() as conn:
+        await _ensure_schema(conn)
+        cursor = await conn.execute("SELECT body FROM runs WHERE run_id = %s", (run_id,))
+        row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return _body(row[0])
+
+
+async def _db_save(work: dict) -> None:
+    async with await _connect() as conn:
+        await _ensure_schema(conn)
+        await conn.execute(_UPSERT_RUN, (work["run_id"], json.dumps(work)))
+        await conn.execute(_UPSERT_CAMPAIGN_COST, (work["run_id"], work.get("cost") or 0))
+
+
+async def _db_list() -> list[dict]:
+    async with await _connect() as conn:
+        await _ensure_schema(conn)
+        cursor = await conn.execute("SELECT body FROM runs ORDER BY updated_at DESC, run_id")
+        rows = await cursor.fetchall()
+    return [_body(row[0]) for row in rows]
+
+
+def _check_id(run_id: str) -> str:
+    if not run_id or run_id != Path(run_id).name:
+        raise HTTPException(status_code=404, detail="run not found")
+    return run_id
+
+
+def _path(run_id: str) -> Path:
+    return RUNS / f"{_check_id(run_id)}.json"
+
+
+def _key(run_id: str) -> str:
+    return f"{RUN_PREFIX}{_check_id(run_id)}.json"
+
+
+async def _put_private(pathname: str, body: bytes) -> None:
+    from vercel import blob
+
+    await blob.put_blob(
+        pathname,
+        body,
+        access="private",
+        content_type="application/json",
+        allow_overwrite=True,
+    )
+
+
+async def _get_private(pathname: str) -> bytes:
+    from vercel import blob
+
+    result = await blob.get_blob(pathname, access="private")
+    return result.body
+
+
+async def _read_image(pathname: str) -> bytes:
+    return await _get_private(pathname)
+
+
+async def _list_private(prefix: str) -> list[str]:
+    from vercel import blob
+
+    names = []
+    async for item in blob.query_blobs(prefix=prefix):
+        names.append(item.pathname)
+    return names
+
+
+async def _load(run_id: str) -> dict:
+    if _use_db():
+        return await _db_load(_check_id(run_id))
+    if not _use_blob():
+        path = _path(run_id)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="run not found")
+        return json.loads(path.read_text())
+    try:
+        body = await _get_private(_key(run_id))
+    except BlobNotFoundError:
+        raise HTTPException(status_code=404, detail="run not found") from None
+    return json.loads(body)
+
+
+async def _save(work: dict) -> None:
+    if _use_db():
+        await _db_save(work)
+        return
+    payload = json.dumps(work)
+    if not _use_blob():
+        RUNS.mkdir(parents=True, exist_ok=True)
+        _path(work["run_id"]).write_text(payload)
+        return
+    await _put_private(_key(work["run_id"]), payload.encode())
+
+
+async def _list() -> list[dict]:
+    if _use_db():
+        return await _db_list()
+    if not _use_blob():
+        if not RUNS.is_dir():
+            return []
+        return [json.loads(path.read_text()) for path in sorted(RUNS.glob("*.json"))]
+    runs = []
+    for pathname in sorted(await _list_private(RUN_PREFIX)):
+        if not pathname.endswith(".json"):
+            continue
+        try:
+            body = await _get_private(pathname)
+        except BlobNotFoundError:
+            continue
+        runs.append(json.loads(body))
+    return runs
+
+
+def _present(work: dict) -> dict:
+    shown = copy.deepcopy(work)
+    run_id = shown.get("run_id") or shown.get("id")
+    images = []
+    for index, image in enumerate(shown.get("images") or []):
+        if isinstance(image, dict) and image.get("pathname") and run_id:
+            item = {key: value for key, value in image.items() if key != "pathname"}
+            item["url"] = f"/api/runs/{run_id}/images/{index}"
+            images.append(item)
+        else:
+            images.append(image)
+    shown["images"] = images
+    return shown
+
+
+def _one_image(brief: dict) -> dict:
+    stored = dict(brief) if isinstance(brief, dict) else {}
+    stored["image_count"] = 1
+    return stored
+
+
+@router.post("/api/runs")
+async def create_run(brief: dict) -> dict:
+    run_id = str(uuid.uuid4())
+    work = new_work({"run_id": run_id, "brief": _one_image(brief)})
+    await _save(work)
+    return _present(work)
+
+
+@router.get("/api/runs")
+async def list_runs() -> list[dict]:
+    return [_present(work) for work in await _list()]
+
+
+@router.get("/api/runs/{run_id}")
+async def get_run(run_id: str) -> dict:
+    return _present(await _load(run_id))
+
+
+@router.get("/api/runs/{run_id}/images/{index}")
+async def campaign_image(run_id: str, index: int):
+    work = await _load(run_id)
+    images = work.get("images") or []
+    if index < 0 or index >= len(images) or not isinstance(images[index], dict):
+        raise HTTPException(status_code=404, detail="image not found")
+    image = images[index]
+    pathname = image.get("pathname")
+    if isinstance(pathname, str) and pathname.startswith("campaigns/") and ".." not in pathname:
+        try:
+            body = await _read_image(pathname)
+        except BlobNotFoundError:
+            raise HTTPException(status_code=404, detail="image not found") from None
+        return Response(content=body, media_type="image/png")
+    url = image.get("url")
+    if isinstance(url, str) and url.startswith("https://"):
+        return RedirectResponse(url)
+    raise HTTPException(status_code=404, detail="image not found")
+
+
+@router.post("/api/runs/{run_id}/next")
+async def next_run(run_id: str) -> dict:
+    work = await _load(run_id)
+    await advance(work)
+    if (await _load(run_id)).get("run_status") == "cancelled":
+        work["run_status"] = "cancelled"
+    await _save(work)
+    return _present(work)
+
+
+@router.post("/api/runs/{run_id}/approve")
+async def approve_run(run_id: str) -> dict:
+    work = await _load(run_id)
+    verdict = work.get("verdict") or {}
+    blocked = work.get("outcome") in {"IMAGES_MISSING", "MAX_REVISIONS_REACHED"}
+    if work.get("run_status") == "cancelled" or work.get("stage") != "review":
+        raise HTTPException(status_code=409, detail="run is not waiting for approval")
+    if not isinstance(verdict, dict) or verdict.get("verdict") != "APPROVED" or verdict.get("redo") != "none" or blocked:
+        raise HTTPException(status_code=409, detail="the critic has not approved this run")
+    word = caption_banned_word(work)
+    if word:
+        work["blocked_word"] = word
+        await _save(work)
+        raise HTTPException(status_code=409, detail="a caption contains a banned word")
+    work["human_approved"] = True
+    work["outcome"] = "APPROVED"
+    work["stage"] = "pm"
+    await _save(work)
+    return _present(work)
+
+
+@router.post("/api/runs/{run_id}/send-back")
+async def send_back(run_id: str, body: dict) -> dict:
+    work = await _load(run_id)
+    target = body.get("target") if isinstance(body, dict) else None
+    note = body.get("note") if isinstance(body, dict) else None
+    if work.get("run_status") == "cancelled" or work.get("stage") != "review":
+        raise HTTPException(status_code=409, detail="run is not waiting for approval")
+    if target not in {"copy", "image"}:
+        raise HTTPException(status_code=409, detail="send the run to copy or image")
+    if target == "image" and work.get("skip_images"):
+        raise HTTPException(status_code=409, detail="this run has no image step")
+    if not isinstance(note, str) or not note.strip():
+        raise HTTPException(status_code=409, detail="a note is required")
+    if int(work.get("round") or 1) + 1 > ROUND_CAP:
+        raise HTTPException(status_code=409, detail="this run has used its five rounds")
+    work["feedback"] = note.strip()
+    work["lane"] = target
+    work["lane_index"] = 0
+    work["stage"] = "lane"
+    work["round"] = int(work["round"]) + 1
+    work["human_approved"] = False
+    work["blocked_word"] = None
+    work["outcome"] = None
+    work["verdict"] = None
+    await _save(work)
+    return _present(work)
+
+
+@router.post("/api/runs/{run_id}/cancel")
+async def cancel_run(run_id: str) -> dict:
+    work = await _load(run_id)
+    work["run_status"] = "cancelled"
+    await _save(work)
+    return _present(work)
+
+===== app/smoke.py
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from a2a.server.agent_execution import AgentExecutor
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+from a2a.server.tasks import InMemoryTaskStore
+from a2a.types.a2a_pb2 import AgentCard
+
+AGENTS = (
+    ("strategist", "Strategist"),
+    ("copywriter", "Copywriter"),
+    ("designer", "Designer"),
+    ("critic", "Critic"),
+    ("pm", "Project Manager"),
+)
+
+
+class SmokeExecutor(AgentExecutor):
+    async def execute(self, context, event_queue) -> None:
+        return None
+
+    async def cancel(self, context, event_queue) -> None:
+        return None
+
+
+def _card(slug: str, name: str) -> AgentCard:
+    card = AgentCard(
+        name=name,
+        description=name,
+        version="0.1.0",
+        default_input_modes=["text"],
+        default_output_modes=["text"],
+    )
+    card.supported_interfaces.add(
+        url=f"http://localhost:8000/a2a/{slug}",
+        protocol_binding="JSONRPC",
+        protocol_version="1.0",
+    )
+    card.capabilities.SetInParent()
+    skill = card.skills.add()
+    skill.id = slug
+    skill.name = name
+    skill.description = name
+    skill.tags.append(slug)
+    return card
+
+
+def smoke_app(slug: str, name: str) -> Starlette:
+    card = _card(slug, name)
+
+    async def smoke(_request):
+        return JSONResponse({"agent": slug, "ok": True})
+
+    post = smoke
+    if slug == "copywriter":
+        from agents.copywriter.graph import copywriter_post
+
+        post = copywriter_post
+    elif slug == "critic":
+        from agents.critic.graph import critic_post
+
+        post = critic_post
+    elif slug == "pm":
+        from agents.pm.graph import pm_post
+
+        post = pm_post
+    elif slug == "designer":
+        from agents.designer.graph import designer_post
+
+        post = designer_post
+    elif slug == "strategist":
+        from agents.strategist.graph import strategist_post
+
+        post = strategist_post
+
+    handler = DefaultRequestHandler(
+        agent_executor=SmokeExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    routes = [
+        *create_agent_card_routes(card),
+        Route("/", endpoint=post, methods=["POST"]),
+        *create_jsonrpc_routes(handler, "/rpc"),
+    ]
+    return Starlette(routes=routes)
+
+===== common/auth.py
+import os
+import secrets
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+
+def require_agent_token() -> str:
+    token = os.environ.get("AGENT_TOKEN")
+    if not token:
+        raise RuntimeError("AGENT_TOKEN is not set")
+    return token
+
+
+def _bearer_matches(header: str | None, expected: str) -> bool:
+    prefix = "Bearer "
+    if header is None or not header.startswith(prefix):
+        return False
+    return secrets.compare_digest(header[len(prefix) :], expected)
+
+
+PASSCODE_COOKIE = "passcode"
+
+
+def _needs_token(path: str) -> bool:
+    if path.endswith("/.well-known/agent-card.json"):
+        return False
+    return path == "/a2a" or path.startswith("/a2a/") or path == "/mcp" or path.startswith("/mcp/")
+
+
+def _needs_passcode(path: str) -> bool:
+    return path == "/api/runs" or path.startswith("/api/runs/")
+
+
+def passcode_matches(cookie: str | None) -> bool:
+    expected = os.environ.get("APP_PASSCODE", "")
+    if not expected or cookie is None:
+        return False
+    return secrets.compare_digest(cookie, expected)
+
+
+class AgentTokenMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if _needs_passcode(request.url.path) and not passcode_matches(
+            request.cookies.get(PASSCODE_COOKIE)
+        ):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        if not _needs_token(request.url.path):
+            return await call_next(request)
+        if not _bearer_matches(request.headers.get("authorization"), require_agent_token()):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        return await call_next(request)
+
+===== common/contract.py
+import json
+import re
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+
+class Scores(BaseModel):
+    on_brief: int = Field(ge=1, le=5)
+    brand_voice: int = Field(ge=1, le=5)
+    image_match: int = Field(ge=1, le=5)
+
+
+class Verdict(BaseModel):
+    verdict: Literal["APPROVED", "NEEDS_REVISION"]
+    redo: Literal["copy", "image", "both", "none"]
+    scores: Scores
+    feedback: str = Field(max_length=299)
+
+    @model_validator(mode="after")
+    def redo_none_only_with_approved(self) -> Self:
+        if self.verdict == "APPROVED" and self.redo != "none":
+            raise ValueError("APPROVED allows redo none only")
+        if self.redo == "none" and self.verdict != "APPROVED":
+            raise ValueError("none is allowed only with APPROVED")
+        return self
+
+
+class CriticFormatError(Exception):
+    pass
+
+
+def parse_verdict(text: str) -> Verdict:
+    payload = _json_object(text)
+    if payload is None:
+        raise CriticFormatError("verdict text has no JSON object")
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise CriticFormatError("verdict text is not JSON") from exc
+    try:
+        return Verdict.model_validate(_prepare(data))
+    except ValidationError as exc:
+        raise CriticFormatError(_validation_message(exc)) from exc
+
+
+def _prepare(data):
+    if not isinstance(data, dict):
+        return data
+    prepared = dict(data)
+    if "feedback" in prepared:
+        prepared["feedback"] = _feedback_text(prepared["feedback"])
+    if "redo" in prepared:
+        prepared["redo"] = _redo_word(prepared["redo"])
+    scores = prepared.get("scores")
+    if isinstance(scores, dict):
+        fixed = dict(scores)
+        for name in ("on_brief", "brand_voice", "image_match"):
+            if fixed.get(name) == 0:
+                fixed[name] = 1
+        prepared["scores"] = fixed
+    return prepared
+
+
+def _redo_word(value):
+    if not isinstance(value, str):
+        return value
+    word = value.strip().casefold()
+    if word in {"copy", "image", "both", "none"}:
+        return word
+    return value
+
+
+def _feedback_text(value):
+    if not isinstance(value, dict):
+        return value
+    parts = []
+    for item in value.values():
+        if isinstance(item, str) and item.strip():
+            parts.append(item.strip())
+    return " ".join(parts)[:299]
+
+
+def _validation_message(exc: ValidationError) -> str:
+    lines = []
+    seen = set()
+    for err in exc.errors():
+        loc = err.get("loc", ())
+        msg = err.get("msg", "")
+        if "APPROVED allows redo none only" in msg and "approved" not in seen:
+            lines.append("APPROVED allows redo none only")
+            seen.add("approved")
+        elif "none is allowed only with APPROVED" in msg and "none" not in seen:
+            lines.append("none is allowed only with APPROVED")
+            seen.add("none")
+        elif loc and loc[0] == "scores" and "scores" not in seen:
+            lines.append("Scores must be whole numbers from 1 to 5.")
+            seen.add("scores")
+        elif loc and loc[0] == "feedback" and "feedback" not in seen:
+            lines.append("Feedback must be one sentence.")
+            seen.add("feedback")
+        elif loc and loc[0] == "verdict" and "verdict" not in seen:
+            lines.append("The verdict must be APPROVED or NEEDS_REVISION.")
+            seen.add("verdict")
+        elif loc and loc[0] == "redo" and "redo" not in seen:
+            lines.append("The redo must be copy, image, both, or none.")
+            seen.add("redo")
+        elif "missing" in err.get("type", "") and "missing" not in seen:
+            lines.append("The verdict is missing a required field.")
+            seen.add("missing")
+    if not lines:
+        return "The critic reply does not match the verdict."
+    return " ".join(lines)
+
+
+def _json_object(text: str) -> str | None:
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if fenced:
+        return fenced.group(1)
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        return match.group(0)
+    return None
+
+===== common/cost.py
+"""Dollar estimate from a model reply. Not the provider's bill. Search is not included."""
+
+PER_MILLION = 1_000_000
+
+# Published standard rates, dollars per 1M tokens. December 16, 2026.
+TEXT_INPUT = 0.15
+TEXT_CACHED = 0.075
+TEXT_OUTPUT = 0.60
+IMAGE_INPUT = 8.00
+IMAGE_TEXT_INPUT = 5.00
+IMAGE_OUTPUT = 30.00
+
+
+def _count(value) -> int:
+    try:
+        return max(int(value or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def text_cost(message) -> float:
+    usage = getattr(message, "usage_metadata", None) or {}
+    if not isinstance(usage, dict):
+        return 0.0
+    details = usage.get("input_token_details") or {}
+    if not isinstance(details, dict):
+        details = {}
+    incoming = _count(usage.get("input_tokens"))
+    outgoing = _count(usage.get("output_tokens"))
+    cached = min(_count(details.get("cache_read")), incoming)
+    fresh = incoming - cached
+    return (fresh * TEXT_INPUT + cached * TEXT_CACHED + outgoing * TEXT_OUTPUT) / PER_MILLION
+
+
+def image_cost(response) -> float:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return 0.0
+    details = getattr(usage, "input_tokens_details", None)
+    image_in = _count(getattr(details, "image_tokens", 0))
+    text_in = _count(getattr(details, "text_tokens", 0))
+    incoming = _count(getattr(usage, "input_tokens", 0))
+    outgoing = _count(getattr(usage, "output_tokens", 0))
+    if image_in + text_in == 0:
+        image_in = incoming
+    return (image_in * IMAGE_INPUT + text_in * IMAGE_TEXT_INPUT + outgoing * IMAGE_OUTPUT) / PER_MILLION
+
+===== common/public_url.py
+import os
+from urllib.parse import urlparse, urlunparse
+
+
+def _host(name: str) -> str:
+    return os.environ.get(name, "").strip().removeprefix("https://").removeprefix("http://").strip("/")
+
+
+def public_base() -> str:
+    configured = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+    local = not configured or "localhost" in configured or "127.0.0.1" in configured
+    if not local:
+        return configured
+    if os.environ.get("VERCEL_ENV") in {"production", "preview"}:
+        production = _host("VERCEL_PROJECT_PRODUCTION_URL")
+        if production:
+            return f"https://{production}"
+    vercel = _host("VERCEL_URL")
+    if vercel:
+        return f"https://{vercel}"
+    return configured or "http://localhost:8000"
+
+
+def on_public_host(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.hostname not in {"localhost", "127.0.0.1"}:
+        return url
+    base = urlparse(public_base())
+    return urlunparse(parsed._replace(scheme=base.scheme, netloc=base.netloc))
+
+===== config/agents.yaml
+strategist: http://localhost:8000/a2a/strategist
+copywriter: http://localhost:8000/a2a/copywriter
+designer: http://localhost:8000/a2a/designer
+critic: http://localhost:8000/a2a/critic
+pm: http://localhost:8000/a2a/pm
+
+===== director/__main__.py
+import argparse
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+
+from director.loop import run
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="director",
+        description="Read a JSON brief and run the director loop until it has an outcome.",
+    )
+    parser.add_argument(
+        "--skip-images",
+        action="store_true",
+        help="Skip the designer.",
+    )
+    parser.add_argument(
+        "brief",
+        nargs="?",
+        help="Path to a JSON brief. Reads stdin when omitted.",
+    )
+    args = parser.parse_args(argv)
+    raw = sys.stdin.read() if args.brief is None else Path(args.brief).read_text()
+    brief = json.loads(raw)
+    started = time.perf_counter()
+    state = asyncio.run(
+        run(
+            {
+                "run_id": brief.get("run_id", "run-1"),
+                "brief": brief,
+                "skip_images": args.skip_images,
+            }
+        )
+    )
+    total = time.perf_counter() - started
+    for item in state["steps"]:
+        print(f"{item['round']} {item['agent']} {item['verdict']} {item['seconds']:.3f}")
+    print(f"{state['outcome']} {state['round']} {total:.3f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+===== director/client.py
+import json
+import os
+from pathlib import Path
+
+import httpx
+import yaml
+from a2a.client import A2ACardResolver, create_client
+from a2a.client.client import ClientConfig
+from a2a.helpers import new_text_message
+from a2a.types.a2a_pb2 import Role, SendMessageRequest
+
+from common.public_url import on_public_host, public_base
+
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "agents.yaml"
+
+
+def agent_urls() -> dict[str, str]:
+    return yaml.safe_load(CONFIG_PATH.read_text())
+
+
+async def call_agent(name: str, payload: dict, *, transport=None, token: str | None = None) -> dict:
+    url = on_public_host(agent_urls()[name]).rstrip("/")
+    if token is None:
+        token = os.environ.get("AGENT_TOKEN", "")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url=public_base(),
+        headers=headers,
+        timeout=httpx.Timeout(300.0),
+    ) as http:
+        resolver = A2ACardResolver(http, base_url=url)
+        card = await resolver.get_agent_card()
+        await create_client(
+            agent=card,
+            client_config=ClientConfig(streaming=False, httpx_client=http),
+        )
+        message = new_text_message(json.dumps(payload), role=Role.ROLE_USER)
+        request = SendMessageRequest(message=message)
+        body = json.loads(request.message.parts[0].text)
+        response = await http.post(f"{url}/", json=body)
+        response.raise_for_status()
+        reply = response.json()
+        if not isinstance(reply, dict):
+            raise TypeError("agent reply is not a JSON object")
+        return reply
+
+===== director/loop.py
+import asyncio
+import re
+import time
+from datetime import datetime
+
+import httpx
+from pydantic import ValidationError
+
+from common.contract import Verdict
+from director.client import call_agent
+
+_RETRY_PAUSES = (2, 5)
+ROUND_CAP = 5
+
+
+async def step(state: dict) -> dict:
+    reply = await call_agent(state["agent"], state["payload"])
+    new_state = dict(state)
+    new_state["reply"] = reply
+    return new_state
+
+
+async def _pause(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _score(verdict: dict) -> int:
+    scores = verdict["scores"]
+    return scores["on_brief"] + scores["brand_voice"] + scores["image_match"]
+
+
+def _payload(agent: str, work: dict) -> dict:
+    if agent == "strategist":
+        return {"run_id": work["run_id"], "brief": work["brief"]}
+    if agent == "copywriter":
+        return {
+            "run_id": work["run_id"],
+            "round": work["round"],
+            "brief": work["brief"],
+            "insights": work["insights"],
+            "tone": work["tone"],
+            "feedback": "" if work["round"] == 1 else work["feedback"],
+        }
+    if agent == "designer":
+        return {
+            "run_id": work["run_id"],
+            "round": work["round"],
+            "brief": work["brief"],
+            "captions": list(work["captions"]),
+            "feedback": work["feedback"],
+        }
+    if agent == "pm":
+        return {
+            "run_id": work["run_id"],
+            "brief": work["brief"],
+            "captions": list(work["captions"]),
+            "images": list(work["images"]),
+            "launch_date": work["brief"].get("launch_date", ""),
+            "created_at": work.get("created_at", ""),
+        }
+    return {
+        "run_id": work["run_id"],
+        "round": work["round"],
+        "brief": work["brief"],
+        "captions": list(work["captions"]),
+        "images": list(work["images"]),
+    }
+
+
+def _parse_verdict(reply: dict) -> dict | None:
+    if not isinstance(reply, dict):
+        return None
+    try:
+        return Verdict.model_validate(reply["verdict"]).model_dump()
+    except (KeyError, TypeError, ValidationError):
+        return None
+
+
+def _agents(phase: str, skip_images: bool) -> tuple[str, ...]:
+    if phase == "image":
+        agents = ("designer",)
+    elif phase == "both":
+        agents = ("copywriter", "designer")
+    else:
+        agents = ("copywriter",)
+    if skip_images:
+        return tuple(agent for agent in agents if agent != "designer")
+    return agents
+
+
+def _cost(reply: dict) -> float:
+    if not isinstance(reply, dict):
+        return 0.0
+    try:
+        return float(reply.get("cost") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _note(work: dict, agent: str, reply: dict, seconds: float) -> None:
+    parsed = _parse_verdict(reply) if agent == "critic" and isinstance(reply, dict) else None
+    cost = _cost(reply)
+    work["steps"].append(
+        {
+            "round": work["round"],
+            "agent": agent,
+            "verdict": parsed["verdict"] if parsed else "-",
+            "seconds": seconds,
+            "reply": reply if isinstance(reply, dict) else {},
+            "cost": cost,
+        }
+    )
+    work["cost"] = sum(step["cost"] for step in work["steps"])
+
+
+async def _call(agent: str, work: dict) -> dict:
+    attempt = 0
+    started = time.perf_counter()
+    while True:
+        try:
+            result = await step({"agent": agent, "payload": _payload(agent, work)})
+            _note(work, agent, result["reply"], time.perf_counter() - started)
+            return result["reply"]
+        except (TimeoutError, httpx.TimeoutException):
+            if attempt >= len(_RETRY_PAUSES):
+                _note(work, agent, {}, time.perf_counter() - started)
+                raise TimeoutError(agent)
+            await _pause(_RETRY_PAUSES[attempt])
+            attempt += 1
+        except Exception:
+            _note(work, agent, {"error": "agent error"}, time.perf_counter() - started)
+            raise
+
+
+def _take_strategist(work: dict, reply: dict) -> None:
+    if reply.get("status") == "SEARCH_UNAVAILABLE":
+        work["insights"] = []
+        work["status"] = "SEARCH_UNAVAILABLE"
+        return
+    work["insights"] = reply.get("insights", [])
+    if reply.get("tone"):
+        work["tone"] = reply["tone"]
+
+
+def _stop(work: dict, outcome: str) -> None:
+    work["outcome"] = outcome
+    work["stage"] = "done"
+
+
+def _critic_approved(work: dict) -> bool:
+    verdict = work.get("verdict") or {}
+    return isinstance(verdict, dict) and verdict.get("verdict") == "APPROVED" and verdict.get("redo") == "none"
+
+
+def caption_banned_word(work: dict) -> str | None:
+    brief = work.get("brief") or {}
+    raw = brief.get("banned_words") or []
+    if isinstance(raw, str):
+        words = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, list):
+        words = [str(part).strip() for part in raw]
+    else:
+        return None
+    captions = [item for item in (work.get("captions") or []) if isinstance(item, str)]
+    text = "\n".join(captions)
+    for word in words:
+        if word and re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE):
+            return word
+    return None
+
+
+def _comment_targets(work: dict, verdict: dict) -> tuple[str, ...]:
+    redo = verdict.get("redo")
+    if redo == "both":
+        return ("copywriter", "designer")
+    if redo == "image":
+        return ("designer",)
+    if redo == "copy":
+        return ("copywriter",)
+    if work.get("lane") == "image":
+        return ("designer",)
+    if work.get("lane") == "both":
+        return ("copywriter", "designer")
+    return ("copywriter",)
+
+
+def _add_critic_comment(work: dict, verdict: dict) -> None:
+    feedback = verdict.get("feedback")
+    if not isinstance(feedback, str) or not feedback.strip():
+        return
+    comments = work.setdefault("critic_comments", {"copywriter": [], "designer": []})
+    item = {"round": work["round"], "verdict": verdict.get("verdict"), "feedback": feedback}
+    for agent in _comment_targets(work, verdict):
+        comments.setdefault(agent, []).append(dict(item))
+
+
+def _hold_for_review(work: dict) -> None:
+    work["stage"] = "review"
+    work["human_approved"] = False
+    work["blocked_word"] = caption_banned_word(work)
+
+
+def _captions_ok(reply: dict) -> bool:
+    captions = reply.get("captions") if isinstance(reply, dict) else None
+    return isinstance(captions, list) and bool(captions) and all(isinstance(item, str) and item.strip() for item in captions)
+
+
+def _designer_failed(reply: dict) -> bool:
+    return not reply.get("images") or bool(reply.get("error"))
+
+
+def _remember(work: dict) -> None:
+    work["versions"].append(
+        {
+            "captions": list(work["captions"]),
+            "images": list(work["images"]),
+            "verdict": work["verdict"],
+        }
+    )
+
+
+def _keep_best(work: dict) -> None:
+    best = max(work["versions"], key=lambda version: _score(version["verdict"]))
+    work["captions"] = best["captions"]
+    work["images"] = best["images"]
+    work["verdict"] = best["verdict"]
+    work["feedback"] = best["verdict"]["feedback"]
+    work["round"] = ROUND_CAP
+    work["outcome"] = "MAX_REVISIONS_REACHED"
+
+
+async def _ask_pm(work: dict) -> dict:
+    reply = await _call("pm", work)
+    if not isinstance(reply, dict):
+        _stop(work, "BAD_REPLY")
+        return work
+    work["timeline"] = reply.get("timeline", [])
+    if reply.get("notion_page_url"):
+        work["notion_page_url"] = reply["notion_page_url"]
+    if reply.get("notion_error"):
+        work["notion_error"] = reply["notion_error"]
+        work["outcome"] = "NOTION_SYNC_FAILED"
+    return work
+
+
+def new_work(state: dict) -> dict:
+    brief = state["brief"]
+    return {
+        "id": state["run_id"],
+        "run_id": state["run_id"],
+        "brief": brief,
+        "round": 1,
+        "insights": [],
+        "tone": brief.get("voice", ""),
+        "captions": [],
+        "images": [],
+        "feedback": "",
+        "critic_comments": {"copywriter": [], "designer": []},
+        "verdict": None,
+        "outcome": None,
+        "timeline": [],
+        "steps": [],
+        "versions": [],
+        "skip_images": bool(state.get("skip_images")),
+        "stage": "strategist",
+        "lane": "copy",
+        "lane_index": 0,
+        "critic_attempt": 0,
+        "run_status": "active",
+        "human_approved": False,
+        "cost": 0,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
+async def _advance_once(work: dict) -> None:
+    if work["stage"] == "review":
+        return
+    if work["stage"] == "strategist":
+        reply = await _call("strategist", work)
+        if not isinstance(reply, dict) or (
+            reply.get("status") != "SEARCH_UNAVAILABLE" and not isinstance(reply.get("insights"), list)
+        ):
+            _stop(work, "BAD_REPLY")
+            return
+        _take_strategist(work, reply)
+        work["stage"] = "lane"
+        work["lane_index"] = 0
+        return
+    if work["stage"] == "lane":
+        agents = _agents(work["lane"], work["skip_images"])
+        agent = agents[work["lane_index"]]
+        reply = await _call(agent, work)
+        if agent == "copywriter":
+            if not _captions_ok(reply):
+                _stop(work, "BAD_REPLY")
+                return
+            work["captions"] = reply["captions"]
+        elif not isinstance(reply, dict):
+            _stop(work, "BAD_REPLY")
+            return
+        elif _designer_failed(reply):
+            work["images"] = []
+            work["outcome"] = "IMAGES_MISSING"
+            _hold_for_review(work)
+            return
+        else:
+            work["images"] = reply["images"]
+        work["lane_index"] += 1
+        if work["lane_index"] >= len(agents):
+            work["stage"] = "critic"
+            work["critic_attempt"] = 0
+        return
+    if work["stage"] == "critic":
+        reply = await _call("critic", work)
+        verdict = _parse_verdict(reply)
+        if verdict is None:
+            message = reply.get("error") if isinstance(reply, dict) else None
+            if isinstance(message, str) and message:
+                work["feedback"] = message
+            if work["critic_attempt"] == 0:
+                work["critic_attempt"] = 1
+                return
+            work["verdict"] = None
+            work["outcome"] = "CRITIC_FORMAT_ERROR"
+            work["stage"] = "done"
+            return
+        work["verdict"] = verdict
+        work["feedback"] = verdict["feedback"]
+        _add_critic_comment(work, verdict)
+        _remember(work)
+        agents = _agents(work["lane"], work["skip_images"])
+        if verdict["verdict"] == "APPROVED":
+            if work["skip_images"] or "designer" in agents:
+                _hold_for_review(work)
+                return
+            work["lane"] = "image"
+            work["lane_index"] = 0
+            work["stage"] = "lane"
+            return
+        work["lane"] = verdict["redo"]
+        work["round"] += 1
+        if work["round"] > ROUND_CAP:
+            _keep_best(work)
+            _hold_for_review(work)
+            return
+        work["lane_index"] = 0
+        work["stage"] = "lane"
+        return
+    if work["stage"] == "pm":
+        await _ask_pm(work)
+        if work["stage"] != "done":
+            work["stage"] = "done"
+
+
+async def advance(work: dict) -> dict:
+    if work.get("run_status") == "cancelled" or work["stage"] == "done":
+        return work
+    try:
+        await _advance_once(work)
+    except TimeoutError:
+        _stop(work, "AGENT_TIMEOUT")
+    except Exception:
+        _stop(work, "AGENT_ERROR")
+    return work
+
+
+async def run(state: dict) -> dict:
+    work = new_work(state)
+    while work["stage"] != "done":
+        if work["stage"] == "review" and not work.get("human_approved"):
+            if _critic_approved(work) and work.get("outcome") not in {"IMAGES_MISSING", "MAX_REVISIONS_REACHED"}:
+                work["human_approved"] = True
+                work["outcome"] = "APPROVED"
+                work["stage"] = "pm"
+            else:
+                break
+        await advance(work)
+    return work
+
+===== notion/server.py
+import json
+import os
+from pathlib import Path
+
+import httpx
+from fastmcp import FastMCP
+
+FILE_VERSION = "2026-12-01"
+
+mcp = FastMCP("notion")
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(
+        base_url="https://api.notion.com/v1",
+        headers={
+            "Authorization": f"Bearer {os.environ['NOTION_TOKEN']}",
+            "Notion-Version": "2022-06-28",
+            "Content-Type": "application/json",
+        },
+        timeout=30,
+    )
+
+
+def _rich(text: str) -> list[dict]:
+    return [{"type": "text", "text": {"content": text[:2000]}}]
+
+
+def _paragraph(text: str) -> dict:
+    return {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rich(text)}}
+
+
+def _heading(text: str) -> dict:
+    return {"object": "block", "type": "heading_2", "heading_2": {"rich_text": _rich(text)}}
+
+
+def _bullet(text: str) -> dict:
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {"rich_text": _rich(text)},
+    }
+
+
+def _numbered(text: str) -> dict:
+    return {
+        "object": "block",
+        "type": "numbered_list_item",
+        "numbered_list_item": {"rich_text": _rich(text)},
+    }
+
+
+def _brief_lines(brief: str) -> list[str]:
+    try:
+        data = json.loads(brief)
+    except (json.JSONDecodeError, TypeError):
+        return [brief] if brief else []
+    if not isinstance(data, dict):
+        return [brief]
+    labels = (
+        ("brand_name", "Brand"),
+        ("product", "Product"),
+        ("audience", "Audience"),
+        ("voice", "Voice"),
+        ("banned_words", "Banned words"),
+        ("launch_date", "Launch date"),
+        ("image_count", "Image count"),
+    )
+    lines = []
+    for key, label in labels:
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, list):
+            value = ", ".join(str(item) for item in value)
+        lines.append(f"{label}: {value}")
+    return lines or [brief]
+
+
+def _private_path(value: str) -> bool:
+    return value.startswith("campaigns/") and ".." not in value and "://" not in value
+
+
+def _read_private_image(pathname: str) -> bytes:
+    from vercel.blob.sync import get_blob
+
+    return get_blob(pathname, access="private").body
+
+
+def _send_file(upload_url: str, filename: str, body: bytes) -> httpx.Response:
+    return httpx.post(
+        upload_url,
+        headers={
+            "Authorization": f"Bearer {os.environ['NOTION_TOKEN']}",
+            "Notion-Version": FILE_VERSION,
+        },
+        files={"file": (filename, body, "image/png")},
+        timeout=30,
+    )
+
+
+def _file_upload(client: httpx.Client, pathname: str) -> str | None:
+    body = _read_private_image(pathname)
+    created = client.post(
+        "/file_uploads",
+        headers={"Notion-Version": FILE_VERSION},
+        json={
+            "mode": "single_part",
+            "filename": Path(pathname).name,
+            "content_type": "image/png",
+        },
+    )
+    if created.status_code >= 400:
+        return None
+    payload = created.json()
+    upload_id = payload.get("id")
+    upload_url = payload.get("upload_url")
+    if not upload_id or not upload_url:
+        return None
+    sent = _send_file(upload_url, Path(pathname).name, body)
+    if sent.status_code >= 400:
+        return None
+    return upload_id
+
+
+def _image_block(url: str, upload_id: str | None) -> dict:
+    if upload_id:
+        image = {"type": "file_upload", "file_upload": {"id": upload_id}}
+    else:
+        image = {"type": "external", "external": {"url": url}}
+    return {"object": "block", "type": "image", "image": image}
+
+
+def _children(brief: str, captions: list[str], image_urls: list[str], timeline: list[dict], run_id: str, uploads: dict[str, str]) -> list[dict]:
+    children = [_paragraph("Needs review"), _heading("Brief")]
+    children.extend(_bullet(line) for line in _brief_lines(brief))
+    if captions:
+        children.append(_heading("Captions"))
+        children.extend(_numbered(caption) for caption in captions)
+    if image_urls:
+        children.append(_heading("Image"))
+        children.extend(_image_block(url, uploads.get(url)) for url in image_urls)
+    if timeline:
+        children.append(_heading("Timeline"))
+        children.extend(
+            _numbered(f"{item.get('task', '')} — {item.get('owner', '')} — {item.get('due', '')}")
+            for item in timeline
+        )
+    children.append(_paragraph(f"run_id: {run_id}"))
+    return children
+
+
+def _page(parent_id: str, title: str, brief: str, captions: list[str], image_urls: list[str], timeline: list[dict], run_id: str, uploads: dict[str, str]) -> dict:
+    children = _children(brief, captions, image_urls, timeline, run_id, uploads)
+    return {
+        "parent": {"page_id": parent_id},
+        "properties": {"title": {"title": [{"type": "text", "text": {"content": title[:2000]}}]}},
+        "children": children,
+    }
+
+
+def _error(response: httpx.Response) -> dict | None:
+    if response.status_code < 400:
+        return None
+    return {"error": f"Notion returned {response.status_code}"}
+
+
+def _contains_run(client: httpx.Client, page_id: str, run_id: str) -> bool:
+    response = client.get(f"/blocks/{page_id}/children", params={"page_size": 100})
+    if response.status_code >= 400:
+        return False
+    return run_id in json.dumps(response.json())
+
+
+def _existing_page(client: httpx.Client, run_id: str) -> dict | None:
+    response = client.post(
+        "/search",
+        json={"query": run_id, "filter": {"property": "object", "value": "page"}},
+    )
+    failed = _error(response)
+    if failed:
+        return failed
+    for page in response.json().get("results") or []:
+        url = page.get("url")
+        page_id = page.get("id")
+        if url and page_id and _contains_run(client, page_id, run_id):
+            return {"page_url": url}
+    return None
+
+
+@mcp.tool
+def create_campaign_page(
+    title: str,
+    brief: str,
+    captions: list[str],
+    image_urls: list[str],
+    timeline: list[dict],
+    run_id: str,
+) -> dict:
+    if not os.environ.get("NOTION_TOKEN"):
+        return {"error": "NOTION_TOKEN is not set"}
+    parent_id = os.environ.get("NOTION_PARENT_PAGE_ID", "")
+    if not parent_id:
+        return {"error": "NOTION_PARENT_PAGE_ID is not set"}
+    try:
+        with _client() as client:
+            existing = _existing_page(client, run_id)
+            if existing:
+                return existing
+            uploads = {}
+            for url in image_urls:
+                if not _private_path(url):
+                    continue
+                upload_id = _file_upload(client, url)
+                if not upload_id:
+                    return {"error": "Notion could not store the image"}
+                uploads[url] = upload_id
+            page = _page(parent_id, title, brief, captions, image_urls, timeline, run_id, uploads)
+            if uploads:
+                response = client.post("/pages", headers={"Notion-Version": FILE_VERSION}, json=page)
+            else:
+                response = client.post("/pages", json=page)
+            failed = _error(response)
+            if failed:
+                return failed
+            url = response.json().get("url")
+            if not url:
+                return {"error": "Notion returned no page url"}
+            return {"page_url": url}
+    except httpx.HTTPError:
+        return {"error": "Notion request failed"}
+
+===== tests/conftest.py
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def hide_database_url(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+===== tests/test_auth.py
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_missing_agent_token_names_the_setting(monkeypatch):
+    monkeypatch.delenv("AGENT_TOKEN", raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        with TestClient(app):
+            pass
+    message = str(exc.value)
+    assert "AGENT_TOKEN" in message
+    assert "test-token" not in message
+
+===== tests/test_copywriter_graph.py
+from agents.copywriter.graph import chain
+
+
+class FakeChat:
+    def __init__(self, model):
+        self.model = model
+        self.prompt = None
+
+    def invoke(self, text):
+        self.prompt = text
+        return type("Reply", (), {"content": "One caption\nTwo caption\nThree caption"})()
+
+
+def _run(monkeypatch, **overrides):
+    fake = FakeChat(model=None)
+
+    def fake_chat(*, model):
+        fake.model = model
+        return fake
+
+    monkeypatch.setenv("TEXT_MODEL", "gpt-4o-mini")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("agents.copywriter.graph.ChatOpenAI", fake_chat)
+    state = {
+        "run_id": "run-1",
+        "round": 1,
+        "brief": {"product": "beans", "banned_words": ["cheap"]},
+        "insights": ["people want a slower morning"],
+        "tone": "warm",
+        "feedback": "",
+        "captions": [],
+    }
+    state.update(overrides)
+    return chain.invoke(state), fake
+
+
+def test_copywriter_returns_three_captions_and_includes_banned_word(monkeypatch):
+    result, fake = _run(monkeypatch)
+    assert fake.model == "gpt-4o-mini"
+    assert result["captions"] == ["One caption", "Two caption", "Three caption"]
+    assert "cheap" in fake.prompt
+    assert "Change only that." not in fake.prompt
+
+
+def test_copywriter_redo_changes_only_the_feedback(monkeypatch):
+    _result, fake = _run(monkeypatch, round=2, feedback="Caption 2 is too long.")
+    assert "Caption 2 is too long." in fake.prompt
+    assert "Change only that." in fake.prompt
+
+===== tests/test_cost.py
+from common.cost import image_cost, text_cost
+
+
+class Message:
+    def __init__(self, usage):
+        self.usage_metadata = usage
+
+
+class Details:
+    def __init__(self, image_tokens, text_tokens):
+        self.image_tokens = image_tokens
+        self.text_tokens = text_tokens
+
+
+class Usage:
+    def __init__(self, input_tokens, output_tokens, image_tokens=0, text_tokens=0):
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.input_tokens_details = Details(image_tokens, text_tokens)
+
+
+class ImageResponse:
+    def __init__(self, usage):
+        self.usage = usage
+
+
+def test_text_cost_uses_the_published_writing_rates():
+    message = Message({"input_tokens": 1_000_000, "output_tokens": 1_000_000, "input_token_details": {}})
+    assert text_cost(message) == 0.75
+
+
+def test_cached_writing_is_priced_lower():
+    message = Message(
+        {
+            "input_tokens": 1_000_000,
+            "output_tokens": 0,
+            "input_token_details": {"cache_read": 1_000_000},
+        }
+    )
+    assert text_cost(message) == 0.075
+
+
+def test_text_cost_is_zero_without_usage():
+    assert text_cost(object()) == 0.0
+
+
+def test_image_cost_uses_the_published_picture_rates():
+    response = ImageResponse(Usage(2_000_000, 1_000_000, image_tokens=1_000_000, text_tokens=1_000_000))
+    assert image_cost(response) == 43.0
+
+
+def test_image_cost_is_zero_without_usage():
+    assert image_cost(ImageResponse(None)) == 0.0
+
+===== tests/test_critic_graph.py
+from agents.critic.graph import chain
+
+FENCED = """```json
+{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 5, "brand_voice": 4, "image_match": 4}, "feedback": "On brief."}
+```"""
+
+MISSING_FIELD = '{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 5, "brand_voice": 4, "image_match": 4}}'
+
+
+class FakeChat:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.prompts = []
+
+    def invoke(self, text):
+        self.prompts.append(text)
+        content = self.replies.pop(0)
+        return type("Reply", (), {"content": content})()
+
+
+def _run(monkeypatch, replies):
+    fake = FakeChat(replies)
+
+    def fake_chat(*, model):
+        assert model == "gpt-4o-mini"
+        return fake
+
+    monkeypatch.setenv("TEXT_MODEL", "gpt-4o-mini")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("agents.critic.graph.ChatOpenAI", fake_chat)
+    result = chain.invoke(
+        {
+            "run_id": "run-1",
+            "round": 1,
+            "brief": {"product": "beans", "banned_words": ["cheap"]},
+            "captions": ["Morning beans, no rush."],
+            "images": [],
+            "verdict": {},
+            "error": "",
+        }
+    )
+    return result, fake
+
+
+def test_fenced_verdict_passes(monkeypatch):
+    result, fake = _run(monkeypatch, [FENCED])
+    assert result["verdict"]["verdict"] == "APPROVED"
+    assert result["verdict"]["redo"] == "none"
+    assert len(fake.prompts) == 1
+    assert "banned words" in fake.prompts[0]
+    assert "redo must be exactly one of these words: copy, image, both, none." in fake.prompts[0]
+
+
+def test_missing_field_is_not_approved(monkeypatch):
+    result, fake = _run(monkeypatch, [MISSING_FIELD, MISSING_FIELD])
+    assert not result["verdict"].get("verdict")
+    assert "not valid JSON" not in result["error"]
+    assert result["error"]
+    assert len(fake.prompts) == 2
+    assert "failed" in fake.prompts[1].lower()
+
+
+def test_plain_text_says_the_reply_is_not_json(monkeypatch):
+    result, fake = _run(monkeypatch, ["Not a verdict.", "Still not a verdict."])
+    assert result["error"] == "The critic reply is not valid JSON."
+    assert len(fake.prompts) == 2
+
+
+def test_zero_score_and_feedback_object_still_pass(monkeypatch):
+    text = '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 4, "brand_voice": 4, "image_match": 0}, "feedback": {"on_brief": "All captions stay on the product.", "image_match": "No picture to judge."}}'
+    result, fake = _run(monkeypatch, [text])
+    assert result["verdict"]["scores"]["image_match"] == 1
+    assert result["verdict"]["feedback"] == "All captions stay on the product. No picture to judge."
+    assert result["error"] == ""
+    assert len(fake.prompts) == 1
+
+
+def test_revision_with_no_redo_says_so(monkeypatch):
+    text = '{"verdict": "NEEDS_REVISION", "redo": "none", "scores": {"on_brief": 4, "brand_voice": 4, "image_match": 4}, "feedback": "Hold the captions."}'
+    result, fake = _run(monkeypatch, [text, text])
+    assert result["error"] == "The critic skipped a rewrite without approving the work."
+    assert len(fake.prompts) == 2
+
+
+def test_approved_with_a_redo_says_so(monkeypatch):
+    text = '{"verdict": "APPROVED", "redo": "copy", "scores": {"on_brief": 5, "brand_voice": 4, "image_match": 4}, "feedback": "Change caption 1."}'
+    result, fake = _run(monkeypatch, [text])
+    assert result["error"] == "The critic approved the work and also asked for a rewrite."
+    assert len(fake.prompts) == 1
+
+===== tests/test_critic_mount.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+TOKEN = "test-token"
+CARD = "/a2a/critic/.well-known/agent-card.json"
+
+
+def test_critic_card_is_open(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    response = TestClient(app).get(CARD)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["name"] == "Critic"
+    interface = body["supportedInterfaces"][0]
+    assert interface["url"] == "http://localhost:8000/a2a/critic"
+    assert interface["protocolBinding"] == "JSONRPC"
+    assert interface["protocolVersion"] == "1.0"
+
+
+def test_critic_post_without_token_is_401(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    response = TestClient(app).post("/a2a/critic/")
+    assert response.status_code == 401
+
+
+def test_critic_post_with_token(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    monkeypatch.setenv("TEXT_MODEL", "gpt-4o-mini")
+
+    class FakeChat:
+        def invoke(self, _text):
+            return type(
+                "Reply",
+                (),
+                {
+                    "content": '{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 5, "brand_voice": 4, "image_match": 4}, "feedback": "On brief."}'
+                },
+            )()
+
+    monkeypatch.setattr(
+        "agents.critic.graph.ChatOpenAI",
+        lambda *, model: FakeChat(),
+    )
+    response = TestClient(app).post(
+        "/a2a/critic/",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json={
+            "run_id": "run-1",
+            "round": 1,
+            "brief": {"product": "beans"},
+            "captions": ["Morning beans."],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["agent"] == "critic"
+    assert response.json()["verdict"]["verdict"] == "APPROVED"
+
+===== tests/test_designer_graph.py
+import base64
+import json
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+TOKEN = "test-token"
+PNG = b"png-bytes"
+ENCODED = base64.b64encode(PNG).decode()
+
+
+class _Image:
+    def __init__(self, payload):
+        self.b64_json = payload
+
+
+class _Details:
+    image_tokens = 0
+    text_tokens = 0
+
+
+class _Usage:
+    input_tokens = 0
+    output_tokens = 1_000_000
+    input_tokens_details = _Details()
+
+
+class _Response:
+    def __init__(self, payloads, usage=None):
+        self.data = [_Image(payload) for payload in payloads]
+        self.usage = usage
+
+
+class FakeImages:
+    def __init__(self, payloads, failures=0, usage=None):
+        self.payloads = payloads
+        self.failures = failures
+        self.usage = usage
+        self.calls = []
+
+    def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("refused")
+        return _Response(self.payloads, self.usage)
+
+
+class FakeBlob:
+    def __init__(self):
+        self.calls = []
+
+    async def put_blob(self, pathname, body, **kwargs):
+        self.calls.append((pathname, body, kwargs))
+        return type("Uploaded", (), {"url": f"https://blob.example/{pathname}"})()
+
+
+def _install(monkeypatch, images, blob):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    monkeypatch.setenv("IMAGE_MODEL", "image-test")
+    monkeypatch.setenv("IMAGE_QUALITY", "low")
+    monkeypatch.setenv("IMAGE_COUNT", "1")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("agents.designer.graph.OpenAI", lambda: type("Client", (), {"images": images})())
+    monkeypatch.setattr("agents.designer.graph.blob.put_blob", blob.put_blob)
+
+
+def _post():
+    return TestClient(app).post(
+        "/a2a/designer/",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json={
+            "run_id": "run-9",
+            "round": 2,
+            "brief": {"product": "Morning beans", "audience": "a quiet kitchen", "voice": "Warm"},
+            "captions": ["One quiet cup."],
+        },
+    )
+
+
+def test_designer_uploads_a_link_and_hides_the_bytes(monkeypatch):
+    images = FakeImages([ENCODED])
+    store = FakeBlob()
+    _install(monkeypatch, images, store)
+
+    response = _post()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent"] == "designer"
+    assert body["images"] == [
+        {
+            "url": "https://blob.example/campaigns/run-9/2-1.png",
+            "prompt": body["images"][0]["prompt"],
+        }
+    ]
+    assert "Morning beans" in body["images"][0]["prompt"]
+    assert "error" not in body
+    assert body["cost"] == 0
+    assert images.calls[0]["model"] == "image-test"
+    assert images.calls[0]["quality"] == "low"
+    assert images.calls[0]["n"] == 1
+    pathname, payload, options = store.calls[0]
+    assert pathname == "campaigns/run-9/2-1.png"
+    assert payload == PNG
+    assert options == {"access": "public", "content_type": "image/png", "allow_overwrite": True}
+    sent = json.dumps(body)
+    assert ENCODED not in sent
+    assert "png-bytes" not in sent
+
+
+def test_designer_retries_once_with_a_safer_prompt(monkeypatch):
+    images = FakeImages([ENCODED], failures=1)
+    store = FakeBlob()
+    _install(monkeypatch, images, store)
+
+    response = _post()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(images.calls) == 2
+    assert "Safer retry" in images.calls[1]["prompt"]
+    assert body["images"][0]["url"].endswith("2-1.png")
+    assert "Safer retry" in body["images"][0]["prompt"]
+    assert len(store.calls) == 1
+
+
+def test_designer_returns_an_empty_list_after_the_retry(monkeypatch):
+    images = FakeImages([ENCODED], failures=2)
+    store = FakeBlob()
+    _install(monkeypatch, images, store)
+
+    response = _post()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["images"] == []
+    assert body["error"] == "image generation failed"
+    assert store.calls == []
+    assert ENCODED not in json.dumps(body)
+    assert body["cost"] == 0
+
+
+def test_designer_reports_the_picture_estimate(monkeypatch):
+    images = FakeImages([ENCODED], usage=_Usage())
+    store = FakeBlob()
+    _install(monkeypatch, images, store)
+
+    response = _post()
+
+    assert response.status_code == 200
+    assert response.json()["cost"] == 30.0
+
+===== tests/test_designer_prompt.py
+from agents.designer.graph import image_prompt
+
+
+def test_image_prompt_names_the_product_and_bans_faces_logos_and_text(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    result = image_prompt(
+        {
+            "brief": {
+                "product": "Morning beans",
+                "audience": "a quiet kitchen",
+                "voice": "Warm",
+            },
+            "captions": ["One quiet cup.", "Beans, not a rush.", "Warm, and unhurried."],
+        }
+    )
+    prompt = result["prompt"]
+    assert "Morning beans" in prompt
+    assert "a quiet kitchen" in prompt
+    assert "Warm" in prompt
+    assert "One quiet cup." in prompt
+    assert "No real faces." in prompt
+    assert "No other brands' logos." in prompt
+    assert "No text in the picture." in prompt
+
+===== tests/test_director_cli.py
+import json
+
+import pytest
+
+from director.__main__ import main
+
+
+def test_help_runs():
+    with pytest.raises(SystemExit) as caught:
+        main(["--help"])
+    assert caught.value.code == 0
+
+
+def test_fake_client_prints_an_outcome(monkeypatch, tmp_path, capsys):
+    async def fake_call(name, payload, **_kwargs):
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": ["Morning beans."]}
+        if name == "critic":
+            return {
+                "agent": "critic",
+                "verdict": {
+                    "verdict": "APPROVED",
+                    "redo": "none",
+                    "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 5},
+                    "feedback": "On brief.",
+                },
+            }
+        if name == "pm":
+            return {
+                "agent": "pm",
+                "timeline": [{"task": "Post", "owner": "brand", "due": "2026-02-01"}],
+            }
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps({"product": "beans", "voice": "warm", "launch_date": "2026-02-01"}))
+
+    assert main(["--skip-images", str(brief)]) == 0
+
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert [line.split()[1] for line in lines[:-1]] == ["strategist", "copywriter", "critic", "pm"]
+    assert lines[2].split()[2] == "APPROVED"
+    assert lines[-1].split()[0] == "APPROVED"
+
+===== tests/test_director_client.py
+import asyncio
+
+import httpx
+import pytest
+
+from app.main import app
+from director.client import call_agent
+
+PAYLOAD = {
+    "run_id": "run-1",
+    "round": 1,
+    "brief": {"product": "beans", "banned_words": ["cheap"]},
+    "captions": ["Morning beans."],
+}
+
+
+class FakeChat:
+    def invoke(self, _text):
+        return type(
+            "Reply",
+            (),
+            {
+                "content": '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 2, "brand_voice": 3, "image_match": 3}, "feedback": "Caption uses the banned word cheap."}'
+            },
+        )()
+
+
+def test_critic_json_comes_back_only_with_the_token(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("TEXT_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr("agents.critic.graph.ChatOpenAI", lambda *, model: FakeChat())
+    transport = httpx.ASGITransport(app=app)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(call_agent("critic", PAYLOAD, transport=transport, token=""))
+
+    reply = asyncio.run(call_agent("critic", PAYLOAD, transport=transport))
+    assert reply["agent"] == "critic"
+    assert reply["verdict"]["verdict"] == "NEEDS_REVISION"
+
+===== tests/test_director_loop.py
+import asyncio
+
+import httpx
+
+from director.loop import caption_banned_word, run
+
+BRIEF = {"product": "beans", "voice": "warm", "launch_date": "2026-02-01"}
+
+
+def _verdict(name, redo, score, feedback):
+    return {
+        "agent": "critic",
+        "verdict": {
+            "verdict": name,
+            "redo": redo,
+            "scores": {"on_brief": score, "brand_voice": score, "image_match": score},
+            "feedback": feedback,
+        },
+    }
+
+
+def _install(
+    monkeypatch,
+    verdicts,
+    *,
+    strategist_reply=None,
+    designer_reply=None,
+    pm_reply=None,
+    timeout_agent=None,
+    timeout_exc=TimeoutError,
+):
+    calls = []
+    pending = list(verdicts)
+
+    async def fake_call(name, payload, **_kwargs):
+        calls.append((name, payload))
+        if timeout_agent == name:
+            raise timeout_exc(name)
+        if name == "strategist":
+            return strategist_reply or {
+                "agent": "strategist",
+                "insights": ["morning rush"],
+                "tone": "warm",
+            }
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": [f"round-{payload['round']}"]}
+        if name == "designer":
+            return designer_reply or {
+                "agent": "designer",
+                "images": [{"url": "http://img", "prompt": "beans"}],
+            }
+        if name == "critic":
+            return pending.pop(0)
+        if name == "pm":
+            return pm_reply or {
+                "agent": "pm",
+                "timeline": [{"task": "Post", "owner": "brand", "due": "2026-02-01"}],
+            }
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    return calls
+
+
+def _names(calls):
+    return [name for name, _payload in calls]
+
+
+def test_revise_once_then_approve(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        [
+            _verdict("NEEDS_REVISION", "copy", 2, "Drop the banned word."),
+            _verdict("APPROVED", "none", 5, "On brief."),
+            _verdict("APPROVED", "none", 5, "Images match."),
+        ],
+        pm_reply={
+            "agent": "pm",
+            "timeline": [{"task": "Post", "owner": "brand", "due": "2026-02-01"}],
+            "notion_page_url": "https://www.notion.so/campaign",
+        },
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls) == [
+        "strategist",
+        "copywriter",
+        "critic",
+        "copywriter",
+        "critic",
+        "designer",
+        "critic",
+        "pm",
+    ]
+    assert calls[1][1]["feedback"] == ""
+    assert calls[3][1]["feedback"] == "Drop the banned word."
+    assert calls[3][1]["round"] == 2
+    assert state["outcome"] == "APPROVED"
+    assert state["round"] == 2
+    assert state["captions"] == ["round-2"]
+    assert state["notion_page_url"] == "https://www.notion.so/campaign"
+    assert state["critic_comments"]["copywriter"] == [
+        {"round": 1, "verdict": "NEEDS_REVISION", "feedback": "Drop the banned word."},
+        {"round": 2, "verdict": "APPROVED", "feedback": "On brief."},
+    ]
+    assert state["critic_comments"]["designer"] == [
+        {"round": 2, "verdict": "APPROVED", "feedback": "Images match."},
+    ]
+
+
+def test_both_redo_is_kept_for_copywriter_and_designer(monkeypatch):
+    _install(
+        monkeypatch,
+        [
+            _verdict("NEEDS_REVISION", "both", 2, "Change the line and the picture."),
+            _verdict("APPROVED", "none", 5, "On brief."),
+        ],
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    shared = {"round": 1, "verdict": "NEEDS_REVISION", "feedback": "Change the line and the picture."}
+    assert state["critic_comments"]["copywriter"][0] == shared
+    assert state["critic_comments"]["designer"][0] == shared
+
+
+def test_never_approve_keeps_best_version(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        [
+            _verdict("NEEDS_REVISION", "copy", 2, "Weak."),
+            _verdict("NEEDS_REVISION", "copy", 5, "Closer."),
+            _verdict("NEEDS_REVISION", "copy", 1, "Worse."),
+            _verdict("NEEDS_REVISION", "copy", 3, "Still off."),
+            _verdict("NEEDS_REVISION", "copy", 1, "No."),
+        ],
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls).count("critic") == 5
+    assert _names(calls).count("copywriter") == 5
+    assert "designer" not in _names(calls)
+    assert state["outcome"] == "MAX_REVISIONS_REACHED"
+    assert state["round"] == 5
+    assert state["captions"] == ["round-2"]
+    assert state["verdict"]["scores"]["on_brief"] == 5
+
+
+def test_image_redo_leaves_captions_unchanged(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        [
+            _verdict("APPROVED", "none", 5, "Captions pass."),
+            _verdict("NEEDS_REVISION", "image", 2, "Wrong cup."),
+            _verdict("APPROVED", "none", 5, "Images match."),
+        ],
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls) == [
+        "strategist",
+        "copywriter",
+        "critic",
+        "designer",
+        "critic",
+        "designer",
+        "critic",
+        "pm",
+    ]
+    assert state["captions"] == ["round-1"]
+    assert calls[5][1]["captions"] == ["round-1"]
+    assert state["outcome"] == "APPROVED"
+
+
+def test_designer_failure_asks_pm_for_a_timeline(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        [_verdict("APPROVED", "none", 5, "Captions pass.")],
+        designer_reply={"agent": "designer", "images": [], "error": "refused"},
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert state["outcome"] == "IMAGES_MISSING"
+    assert state["stage"] == "review"
+    assert state["captions"] == ["round-1"]
+    assert state["timeline"] == []
+    assert "pm" not in _names(calls)
+    assert _names(calls).count("critic") == 1
+
+
+def test_notion_error_keeps_the_timeline(monkeypatch):
+    timeline = [{"task": "Shoot", "owner": "Ada", "due": "2026-02-01"}]
+    calls = _install(
+        monkeypatch,
+        [
+            _verdict("APPROVED", "none", 5, "Captions pass."),
+            _verdict("APPROVED", "none", 5, "Images match."),
+        ],
+        pm_reply={"agent": "pm", "timeline": timeline, "notion_error": "rejected"},
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert state["outcome"] == "NOTION_SYNC_FAILED"
+    assert state["timeline"] == timeline
+    assert _names(calls)[-1] == "pm"
+
+
+def test_search_unavailable_still_reaches_the_copywriter(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        [
+            _verdict("APPROVED", "none", 4, "Captions pass."),
+            _verdict("APPROVED", "none", 4, "Images match."),
+        ],
+        strategist_reply={
+            "agent": "strategist",
+            "status": "SEARCH_UNAVAILABLE",
+            "insights": [],
+            "sources": [],
+        },
+    )
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls)[:2] == ["strategist", "copywriter"]
+    assert calls[1][1]["insights"] == []
+    assert state["outcome"] == "APPROVED"
+
+
+def test_unparsed_critic_does_not_spend_a_round(monkeypatch):
+    bad = {"agent": "critic", "error": "The critic reply is not valid JSON."}
+    calls = _install(monkeypatch, [bad, bad])
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls).count("critic") == 2
+    assert _names(calls).count("copywriter") == 1
+    assert state["round"] == 1
+    assert state["outcome"] == "CRITIC_FORMAT_ERROR"
+    assert state["feedback"] == "The critic reply is not valid JSON."
+    assert "pm" not in _names(calls)
+
+
+def test_bad_verdict_is_retried_once(monkeypatch):
+    bad = {"agent": "critic", "verdict": {"verdict": "APPROVED"}}
+    calls = _install(monkeypatch, [bad, bad])
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert _names(calls).count("critic") == 2
+    assert state["outcome"] == "CRITIC_FORMAT_ERROR"
+    assert state["verdict"] is None
+    assert "pm" not in _names(calls)
+
+
+def test_timeout_retries_without_waiting(monkeypatch):
+    waits = []
+
+    async def fake_pause(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("director.loop._pause", fake_pause)
+    calls = _install(monkeypatch, [], timeout_agent="strategist")
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert waits == [2, 5]
+    assert _names(calls) == ["strategist", "strategist", "strategist"]
+    assert state["outcome"] == "AGENT_TIMEOUT"
+
+
+def test_httpx_timeout_retries_without_waiting(monkeypatch):
+    waits = []
+
+    async def fake_pause(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("director.loop._pause", fake_pause)
+    calls = _install(monkeypatch, [], timeout_agent="strategist", timeout_exc=httpx.ReadTimeout)
+
+    state = asyncio.run(run({"run_id": "run-1", "brief": BRIEF}))
+
+    assert waits == [2, 5]
+    assert _names(calls) == ["strategist", "strategist", "strategist"]
+    assert state["outcome"] == "AGENT_TIMEOUT"
+
+
+def test_caption_banned_word_matches_the_whole_word():
+    assert caption_banned_word({"brief": {"banned_words": ["cheap"]}, "captions": ["A cheap cup."]}) == "cheap"
+    assert caption_banned_word({"brief": {"banned_words": ["cheap"]}, "captions": ["The cheapest cup."]}) is None
+    assert caption_banned_word({"brief": {"banned_words": "Cheap"}, "captions": ["Keep it cheap."]}) == "Cheap"
+
+===== tests/test_director_step.py
+import asyncio
+
+from director.loop import step
+
+
+def test_one_call_updates_state(monkeypatch):
+    calls = []
+
+    async def fake_call(name, payload, **_kwargs):
+        calls.append((name, payload))
+        return {"agent": name, "insights": ["morning rush"]}
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    state = {
+        "agent": "strategist",
+        "payload": {"run_id": "run-1", "round": 1},
+        "round": 1,
+    }
+
+    new_state = asyncio.run(step(state))
+
+    assert len(calls) == 1
+    assert calls[0] == ("strategist", {"run_id": "run-1", "round": 1})
+    assert new_state["reply"] == {"agent": "strategist", "insights": ["morning rush"]}
+    assert "reply" not in state
+
+===== tests/test_failures.py
+import json
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+BRIEF = {"product": "beans", "voice": "warm", "launch_date": "2026-12-20"}
+
+
+def _verdict(name, redo, feedback):
+    return {
+        "agent": "critic",
+        "cost": 0.03,
+        "verdict": {
+            "verdict": name,
+            "redo": redo,
+            "scores": {"on_brief": 4, "brand_voice": 4, "image_match": 4},
+            "feedback": feedback,
+        },
+    }
+
+
+def _ok(name, **extra):
+    reply = {"agent": name, "cost": 0.01}
+    reply.update(extra)
+    return reply
+
+
+def _run(monkeypatch, tmp_path, handler):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+
+    async def pause(_seconds):
+        return None
+
+    monkeypatch.setattr("director.loop._pause", pause)
+    monkeypatch.setattr("director.loop.call_agent", handler)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json=BRIEF)
+    assert created.status_code == 200
+    run = created.json()
+    while run["stage"] != "done":
+        if run["stage"] == "review":
+            verdict = (run.get("verdict") or {}).get("verdict")
+            if verdict == "APPROVED" and run.get("outcome") not in {"IMAGES_MISSING", "MAX_REVISIONS_REACHED"}:
+                approved = client.post(f"/api/runs/{run['id']}/approve")
+                assert approved.status_code == 200
+                run = approved.json()
+                continue
+            break
+        run = client.post(f"/api/runs/{run['id']}/next").json()
+    return json.loads((tmp_path / f"{run['id']}.json").read_text())
+
+
+def _kept(saved):
+    assert isinstance(saved["cost"], (int, float))
+    assert saved["cost"] == sum(step["cost"] for step in saved["steps"])
+    assert saved["steps"]
+    for step in saved["steps"]:
+        assert isinstance(step["reply"], dict)
+        assert isinstance(step["seconds"], (int, float))
+        assert isinstance(step["cost"], (int, float))
+        assert "verdict" in step
+
+
+def test_strategist_timeout_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        raise TimeoutError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "AGENT_TIMEOUT"
+    assert saved["steps"][-1]["agent"] == "strategist"
+    _kept(saved)
+
+
+def test_copywriter_error_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            raise RuntimeError("down")
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "AGENT_ERROR"
+    assert saved["steps"][-1]["agent"] == "copywriter"
+    assert saved["steps"][-1]["reply"] == {"error": "agent error"}
+    _kept(saved)
+
+
+def test_copywriter_bad_reply_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            return _ok("copywriter", captions="not a list")
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "BAD_REPLY"
+    assert saved["steps"][-1]["agent"] == "copywriter"
+    assert saved["steps"][-1]["reply"]["captions"] == "not a list"
+    _kept(saved)
+
+
+def test_critic_format_error_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            return _ok("copywriter", captions=["Morning beans."])
+        if name == "critic":
+            return {"agent": "critic", "cost": 0.03, "verdict": {"verdict": "APPROVED"}}
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "CRITIC_FORMAT_ERROR"
+    assert saved["verdict"] is None
+    assert [step["agent"] for step in saved["steps"]].count("critic") == 2
+    _kept(saved)
+
+
+def test_designer_images_missing_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            return _ok("copywriter", captions=["Morning beans."])
+        if name == "designer":
+            return _ok("designer", images=[], error="refused")
+        if name == "critic":
+            return _verdict("APPROVED", "none", "On brief.")
+        if name == "pm":
+            return _ok("pm", timeline=[{"task": "Publish", "owner": "brand", "due": "2026-12-20"}])
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "IMAGES_MISSING"
+    assert saved["stage"] == "review"
+    assert saved["timeline"] == []
+    assert "pm" not in [step["agent"] for step in saved["steps"]]
+    assert "designer" in [step["agent"] for step in saved["steps"]]
+    _kept(saved)
+
+
+def test_pm_notion_sync_failed_is_saved(monkeypatch, tmp_path):
+    async def handler(name, payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            return _ok("copywriter", captions=["Morning beans."])
+        if name == "designer":
+            return _ok("designer", images=[{"url": "https://example.com/a.png", "prompt": "beans"}])
+        if name == "critic":
+            return _verdict("APPROVED", "none", "On brief.")
+        if name == "pm":
+            return _ok(
+                "pm",
+                timeline=[{"task": "Publish", "owner": "brand", "due": payload["launch_date"]}],
+                notion_error="Notion returned 500",
+            )
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "NOTION_SYNC_FAILED"
+    assert saved["timeline"][0]["due"] == "2026-12-20"
+    assert saved["steps"][-1]["agent"] == "pm"
+    assert saved["steps"][-1]["reply"]["notion_error"] == "Notion returned 500"
+    _kept(saved)
+
+
+def test_max_revisions_is_saved(monkeypatch, tmp_path):
+    async def handler(name, _payload, **_kwargs):
+        if name == "strategist":
+            return _ok("strategist", insights=["morning rush"], tone="warm")
+        if name == "copywriter":
+            return _ok("copywriter", captions=["Morning beans."])
+        if name == "critic":
+            return _verdict("NEEDS_REVISION", "copy", "Try again.")
+        if name == "pm":
+            return _ok("pm", timeline=[{"task": "Publish", "owner": "brand", "due": "2026-12-20"}])
+        raise AssertionError(name)
+
+    saved = _run(monkeypatch, tmp_path, handler)
+
+    assert saved["outcome"] == "MAX_REVISIONS_REACHED"
+    assert saved["stage"] == "review"
+    assert saved["verdict"]["verdict"] == "NEEDS_REVISION"
+    assert saved["steps"][-1]["agent"] == "critic"
+    assert "pm" not in [step["agent"] for step in saved["steps"]]
+    _kept(saved)
+
+===== tests/test_health.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_health(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    response = TestClient(app).get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert response.request.headers.get("authorization") is None
+
+
+def test_homepage_ignores_the_frozen_deploy_date(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    response = TestClient(app).get(
+        "/",
+        headers={"If-Modified-Since": "Sat, 20 Oct 2018 01:46:40 GMT"},
+    )
+    assert response.status_code == 200
+    assert 'rel="stylesheet"' in response.text
+    assert "last-modified" not in response.headers
+
+===== tests/test_hello_model.py
+from scripts.hello_model import PROMPT, chain
+
+
+class FakeChat:
+    def __init__(self, model):
+        self.model = model
+        self.seen = None
+
+    def invoke(self, text):
+        self.seen = text
+        return type("Reply", (), {"content": "The coffee shop smells like fresh cinnamon."})()
+
+
+def test_hello_model_uses_a_fake_chat(monkeypatch):
+    fake = FakeChat(model=None)
+
+    def fake_chat(*, model):
+        fake.model = model
+        return fake
+
+    monkeypatch.setenv("TEXT_MODEL", "gpt-4o-mini")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("scripts.hello_model.ChatOpenAI", fake_chat)
+
+    result = chain.invoke({"text": ""})
+
+    assert fake.model == "gpt-4o-mini"
+    assert fake.seen == PROMPT
+    assert result["text"] == "The coffee shop smells like fresh cinnamon."
+
+===== tests/test_mcp_mount.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_mcp_post_without_token_is_401(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    response = TestClient(app).post("/mcp")
+    assert response.status_code == 401
+    assert response.request.headers.get("authorization") is None
+
+===== tests/test_notion_page.py
+import json
+
+import httpx
+
+from notion.server import create_campaign_page
+
+
+class FakeNotion:
+    def __init__(self, status: int = 200):
+        self.status = status
+        self.calls = []
+        self.pages = []
+        self.children = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def post(self, path, json=None, headers=None):
+        self.calls.append((path, json))
+        if self.status >= 400:
+            return httpx.Response(self.status, json={"message": "unauthorized"})
+        if path == "/search":
+            return httpx.Response(200, json={"results": list(self.pages)})
+        if path == "/file_uploads":
+            return httpx.Response(
+                200,
+                json={"id": "file-1", "upload_url": "https://upload.example/send", "status": "pending"},
+            )
+        page = {"object": "page", "id": "page-1", "url": "https://www.notion.so/campaign"}
+        self.pages.append(page)
+        self.children = (json or {}).get("children") or []
+        return httpx.Response(200, json=page)
+
+    def get(self, path, params=None):
+        return httpx.Response(200, json={"results": list(self.children)})
+
+
+def _use(monkeypatch, fake: FakeNotion):
+    monkeypatch.setenv("NOTION_TOKEN", "secret-token")
+    monkeypatch.setenv("NOTION_PARENT_PAGE_ID", "parent-page")
+    monkeypatch.setattr("notion.server._client", lambda: fake)
+
+
+def test_same_run_id_does_not_create_another_page(monkeypatch):
+    fake = FakeNotion()
+    _use(monkeypatch, fake)
+
+    first = create_campaign_page("Beans", "A warm shop", ["Morning beans."], [], [], "run-1")
+    second = create_campaign_page("Beans", "A warm shop", ["Morning beans."], [], [], "run-1")
+
+    assert first == {"page_url": "https://www.notion.so/campaign"}
+    assert second == first
+    creates = [body for path, body in fake.calls if path == "/pages"]
+    assert len(creates) == 1
+    assert creates[0]["parent"] == {"page_id": "parent-page"}
+    assert "Needs review" in json.dumps(creates[0])
+
+
+def test_notion_401_returns_error(monkeypatch):
+    fake = FakeNotion(status=401)
+    _use(monkeypatch, fake)
+
+    result = create_campaign_page("Beans", "A warm shop", ["Morning beans."], [], [], "run-1")
+
+    assert result == {"error": "Notion returned 401"}
+    assert "secret-token" not in result["error"]
+    assert not any(path == "/pages" for path, _body in fake.calls)
+
+
+def test_private_image_is_stored_on_the_notion_page(monkeypatch):
+    fake = FakeNotion()
+    sent = {}
+
+    def send(upload_url, filename, body):
+        sent["url"] = upload_url
+        sent["name"] = filename
+        sent["body"] = body
+        return httpx.Response(200, json={"status": "uploaded"})
+
+    _use(monkeypatch, fake)
+    monkeypatch.setattr("notion.server._send_file", send)
+    monkeypatch.setattr("notion.server._read_private_image", lambda pathname: b"png-bytes")
+
+    result = create_campaign_page(
+        "Beans",
+        "A warm shop",
+        ["Morning beans."],
+        ["campaigns/run-1/2-1.png"],
+        [],
+        "run-9",
+    )
+
+    assert result == {"page_url": "https://www.notion.so/campaign"}
+    assert sent == {
+        "url": "https://upload.example/send",
+        "name": "2-1.png",
+        "body": b"png-bytes",
+    }
+    page = json.dumps([body for path, body in fake.calls if path == "/pages"][0])
+    assert "file-1" in page
+    assert "file_upload" in page
+    assert "campaigns/run-1/2-1.png" not in page
+    assert "external" not in page
+
+===== tests/test_parse_verdict.py
+import pytest
+
+from common.contract import CriticFormatError, parse_verdict
+
+
+def test_good_approved():
+    verdict = parse_verdict(
+        '{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 4, "brand_voice": 5, "image_match": 3}, "feedback": "On brief."}'
+    )
+    assert verdict.verdict == "APPROVED"
+    assert verdict.redo == "none"
+
+
+def test_good_needs_revision():
+    verdict = parse_verdict(
+        '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 2, "brand_voice": 3, "image_match": 4}, "feedback": "Caption 2 is off."}'
+    )
+    assert verdict.verdict == "NEEDS_REVISION"
+    assert verdict.redo == "copy"
+
+
+def test_json_inside_a_fence():
+    text = """```json
+{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 4}, "feedback": "Ship it."}
+```"""
+    verdict = parse_verdict(text)
+    assert verdict.verdict == "APPROVED"
+    assert verdict.feedback == "Ship it."
+
+
+def test_missing_field():
+    with pytest.raises(CriticFormatError):
+        parse_verdict(
+            '{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 4, "brand_voice": 5, "image_match": 3}}'
+        )
+
+
+def test_score_out_of_range():
+    with pytest.raises(CriticFormatError):
+        parse_verdict(
+            '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 6, "brand_voice": 3, "image_match": 3}, "feedback": "Too high."}'
+        )
+
+
+def test_unknown_verdict():
+    with pytest.raises(CriticFormatError):
+        parse_verdict(
+            '{"verdict": "MAYBE", "redo": "none", "scores": {"on_brief": 4, "brand_voice": 5, "image_match": 3}, "feedback": "Unclear."}'
+        )
+
+
+def test_approved_that_still_asks_for_a_redo():
+    with pytest.raises(CriticFormatError):
+        parse_verdict(
+            '{"verdict": "APPROVED", "redo": "copy", "scores": {"on_brief": 4, "brand_voice": 5, "image_match": 3}, "feedback": "Change caption 1."}'
+        )
+
+
+def test_plain_text():
+    with pytest.raises(CriticFormatError):
+        parse_verdict("This is not a verdict.")
+
+
+def test_feedback_object_becomes_one_sentence():
+    verdict = parse_verdict(
+        '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 4, "brand_voice": 4, "image_match": 3}, "feedback": {"on_brief": "All captions stay on the product.", "image_match": "No picture to judge."}}'
+    )
+    assert verdict.feedback == "All captions stay on the product. No picture to judge."
+
+
+def test_zero_image_score_becomes_the_lowest_score():
+    verdict = parse_verdict(
+        '{"verdict": "APPROVED", "redo": "none", "scores": {"on_brief": 5, "brand_voice": 4, "image_match": 0}, "feedback": "No picture yet."}'
+    )
+    assert verdict.scores.image_match == 1
+
+
+def test_redo_words_are_accepted_in_any_case():
+    verdict = parse_verdict(
+        '{"verdict": "NEEDS_REVISION", "redo": " Image ", "scores": {"on_brief": 4, "brand_voice": 4, "image_match": 3}, "feedback": "Change the picture."}'
+    )
+    assert verdict.redo == "image"
+
+
+def test_score_error_is_a_sentence():
+    with pytest.raises(CriticFormatError, match="Scores must be whole numbers from 1 to 5."):
+        parse_verdict(
+            '{"verdict": "NEEDS_REVISION", "redo": "copy", "scores": {"on_brief": 6, "brand_voice": 3, "image_match": 3}, "feedback": "Too high."}'
+        )
+
+===== tests/test_passcode.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+CODE = "studio-pass"
+
+
+def test_wrong_passcode_is_refused(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", CODE)
+    response = TestClient(app).post("/api/passcode", json={"passcode": "nope"})
+    assert response.status_code == 401
+    assert "set-cookie" not in response.headers
+    assert CODE not in response.text
+
+
+def test_right_passcode_sets_httponly_cookie(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", CODE)
+    client = TestClient(app)
+    response = client.post("/api/passcode", json={"passcode": CODE})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert "httponly" in response.headers["set-cookie"].lower()
+    opened = client.get("/api/runs")
+    assert opened.status_code == 200
+
+
+def test_run_without_cookie_is_401(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", CODE)
+    client = TestClient(app)
+    response = client.post("/api/runs", json={"product": "beans"})
+    assert response.status_code == 401
+    assert response.request.headers.get("cookie") is None
+    health = client.get("/health")
+    assert health.status_code == 200
+    card = client.get("/a2a/critic/.well-known/agent-card.json")
+    assert card.status_code == 200
+    assert card.request.headers.get("authorization") is None
+
+===== tests/test_pm_graph.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+TOKEN = "test-token"
+BODY = {
+    "run_id": "run-1",
+    "brief": {"product": "beans", "launch_date": "2026-12-20"},
+    "captions": ["Morning beans."],
+    "images": [{"url": "https://example.com/a.png", "prompt": "beans"}],
+    "launch_date": "2026-12-20",
+}
+
+
+class FakeClient:
+    def __init__(self, url, *, auth, result):
+        self.url = url
+        self.auth = auth
+        self.result = result
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.result
+
+
+def _post(monkeypatch, result):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    holder = {}
+
+    def fake_client(url, *, auth):
+        client = FakeClient(url, auth=auth, result=result)
+        holder["client"] = client
+        return client
+
+    monkeypatch.setattr("agents.pm.graph.Client", fake_client)
+    response = TestClient(app).post(
+        "/a2a/pm/",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json=BODY,
+    )
+    return response, holder["client"]
+
+
+def test_timeline_stays_on_or_before_launch_date(monkeypatch):
+    response, client = _post(monkeypatch, {"page_url": "https://www.notion.so/campaign"})
+
+    assert response.status_code == 200
+    body = response.json()
+    dues = [item["due"] for item in body["timeline"]]
+    tasks = [item["task"] for item in body["timeline"]]
+    assert dues == sorted(dues)
+    assert dues[0] == "2026-12-13"
+    assert dues[-1] == "2026-12-20"
+    assert tasks[0] == "Prepare the images"
+    assert tasks[-1] == "Publish the campaign"
+    assert body["notion_page_url"] == "https://www.notion.so/campaign"
+    assert client.auth == TOKEN
+    assert client.url.endswith("/mcp/")
+    assert client.calls[0][0] == "create_campaign_page"
+    assert client.calls[0][1]["timeline"] == body["timeline"]
+    assert client.calls[0][1]["title"].startswith("beans — ")
+
+
+def test_notion_failure_still_returns_the_timeline(monkeypatch):
+    response, _client = _post(monkeypatch, {"error": "Notion returned 401"})
+
+    assert response.status_code == 200
+    body = response.json()
+    dues = [item["due"] for item in body["timeline"]]
+    assert dues == sorted(dues)
+    assert all(due <= "2026-12-20" for due in dues)
+    assert body["notion_error"] == "Notion returned 401"
+    assert "notion_page_url" not in body
+
+===== tests/test_progress_run.py
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_progress_steps_use_a_fake_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    calls = []
+
+    async def fake_call(name, payload, **_kwargs):
+        calls.append(name)
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": ["Morning beans."]}
+        if name == "designer":
+            return {"agent": "designer", "images": [{"url": "https://example.com/a.png", "prompt": "beans"}]}
+        if name == "critic":
+            return {
+                "agent": "critic",
+                "verdict": {
+                    "verdict": "APPROVED",
+                    "redo": "none",
+                    "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 5},
+                    "feedback": "On brief.",
+                },
+            }
+        if name == "pm":
+            return {"agent": "pm", "timeline": [{"task": "Publish", "owner": "brand", "due": payload["launch_date"]}]}
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post(
+        "/api/runs",
+        json={"product": "beans", "voice": "warm", "launch_date": "2026-12-20"},
+    )
+    assert created.status_code == 200
+    run = created.json()
+    assert run["steps"] == []
+    while run["stage"] != "done" and run["run_status"] != "cancelled":
+        if run["stage"] == "review":
+            approved = client.post(f"/api/runs/{run['id']}/approve")
+            assert approved.status_code == 200
+            run = approved.json()
+            continue
+        run = client.post(f"/api/runs/{run['id']}/next").json()
+    assert run["outcome"] == "APPROVED"
+    assert [step["agent"] for step in run["steps"]] == [
+        "strategist",
+        "copywriter",
+        "critic",
+        "designer",
+        "critic",
+        "pm",
+    ]
+    assert run["feedback"] == "On brief."
+    assert "openai" not in " ".join(calls)
+
+===== tests/test_public_url.py
+from common.public_url import on_public_host, public_base
+
+
+def test_laptop_stays_on_localhost(monkeypatch):
+    monkeypatch.delenv("PUBLIC_URL", raising=False)
+    monkeypatch.delenv("VERCEL_URL", raising=False)
+    monkeypatch.delenv("VERCEL_ENV", raising=False)
+    monkeypatch.delenv("VERCEL_PROJECT_PRODUCTION_URL", raising=False)
+    assert public_base() == "http://localhost:8000"
+
+
+def test_explicit_public_url_wins(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "https://studio.example")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("VERCEL_URL", "creative-studio-abc.vercel.app")
+    assert public_base() == "https://studio.example"
+
+
+def test_production_uses_the_public_domain_not_the_deployment_host(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "http://localhost:8000")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("VERCEL_URL", "creative-studio-ntgsruuv8-soumyajit-surais-projects.vercel.app")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "creative-studio-two-xi.vercel.app")
+    assert public_base() == "https://creative-studio-two-xi.vercel.app"
+    assert on_public_host("http://localhost:8000/a2a/strategist") == (
+        "https://creative-studio-two-xi.vercel.app/a2a/strategist"
+    )
+
+
+def test_preview_uses_the_public_domain(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "http://localhost:8000")
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setenv("VERCEL_URL", "creative-studio-abc.vercel.app")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "creative-studio-two-xi.vercel.app")
+    assert public_base() == "https://creative-studio-two-xi.vercel.app"
+
+
+def test_preview_without_a_public_domain_uses_the_deployment_host(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "http://localhost:8000")
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setenv("VERCEL_URL", "creative-studio-abc.vercel.app")
+    monkeypatch.delenv("VERCEL_PROJECT_PRODUCTION_URL", raising=False)
+    assert public_base() == "https://creative-studio-abc.vercel.app"
+
+===== tests/test_runs.py
+import json
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_create_next_and_cancel(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    calls = []
+
+    async def fake_call(name, _payload, **_kwargs):
+        calls.append(name)
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    signed_in = client.post("/api/passcode", json={"passcode": "studio-pass"})
+    assert signed_in.status_code == 200
+    created = client.post("/api/runs", json={"product": "beans", "voice": "warm"})
+
+    assert created.status_code == 200
+    assert created.request.headers.get("authorization") is None
+    run_id = created.json()["id"]
+    assert calls == []
+    assert json.loads((tmp_path / f"{run_id}.json").read_text())["brief"]["product"] == "beans"
+
+    listed = client.get("/api/runs")
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [run_id]
+
+    fetched = client.get(f"/api/runs/{run_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["run_status"] == "active"
+
+    stepped = client.post(f"/api/runs/{run_id}/next")
+    assert stepped.status_code == 200
+    assert calls == ["strategist"]
+    assert stepped.json()["insights"] == ["morning rush"]
+    saved = json.loads((tmp_path / f"{run_id}.json").read_text())
+    assert saved["insights"] == ["morning rush"]
+
+    cancelled = client.post(f"/api/runs/{run_id}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["run_status"] == "cancelled"
+
+    again = client.post(f"/api/runs/{run_id}/next")
+    assert again.status_code == 200
+    assert calls == ["strategist"]
+    assert again.json()["run_status"] == "cancelled"
+
+
+def test_cancel_during_a_step_is_kept(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+
+    calls = []
+
+    async def fake_call(name, payload, **_kwargs):
+        calls.append(name)
+        path = tmp_path / f"{payload['run_id']}.json"
+        saved = json.loads(path.read_text())
+        saved["run_status"] = "cancelled"
+        path.write_text(json.dumps(saved))
+        if name == "strategist":
+            return {"agent": name, "insights": ["morning rush"], "tone": "warm"}
+        return {"agent": name, "captions": ["Morning beans."]}
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans", "voice": "warm"})
+    run_id = created.json()["id"]
+    stepped = client.post(f"/api/runs/{run_id}/next")
+    assert stepped.status_code == 200
+    assert stepped.json()["run_status"] == "cancelled"
+    assert stepped.json()["insights"] == ["morning rush"]
+    assert stepped.json()["outcome"] is None
+
+    again = client.post(f"/api/runs/{run_id}/next")
+    assert again.status_code == 200
+    assert again.json()["run_status"] == "cancelled"
+    assert again.json()["outcome"] is None
+    assert calls == ["strategist"]
+
+
+def test_critic_approval_waits_for_a_person_before_pm(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    calls = []
+
+    async def fake_call(name, payload, **_kwargs):
+        calls.append(name)
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": ["Morning beans."]}
+        if name == "designer":
+            return {"agent": "designer", "images": [{"url": "https://example.com/a.png", "prompt": "beans"}]}
+        if name == "critic":
+            return {
+                "agent": "critic",
+                "verdict": {
+                    "verdict": "APPROVED",
+                    "redo": "none",
+                    "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 5},
+                    "feedback": "Ready for review.",
+                },
+            }
+        if name == "pm":
+            return {"agent": "pm", "timeline": [{"task": "Publish", "owner": "brand", "due": payload.get("launch_date", "")}]}
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans", "voice": "warm", "launch_date": "2026-12-20", "skip_images": False})
+    run = created.json()
+    while run["stage"] not in {"review", "done"}:
+        run = client.post(f"/api/runs/{run['id']}/next").json()
+
+    assert run["stage"] == "review"
+    assert run["verdict"]["verdict"] == "APPROVED"
+    assert run["verdict"]["feedback"] == "Ready for review."
+    assert "pm" not in calls
+
+    held = client.post(f"/api/runs/{run['id']}/next")
+    assert held.status_code == 200
+    assert held.json()["stage"] == "review"
+    assert "pm" not in calls
+
+    approved = client.post(f"/api/runs/{run['id']}/approve")
+    assert approved.status_code == 200
+    assert approved.json()["stage"] == "pm"
+    assert approved.json()["human_approved"] is True
+
+    finished = approved.json()
+    while finished["stage"] != "done":
+        finished = client.post(f"/api/runs/{run['id']}/next").json()
+    assert finished["outcome"] == "APPROVED"
+    assert calls[-1] == "pm"
+
+
+def test_banned_word_blocks_approve(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    calls = []
+
+    async def fake_call(name, _payload, **_kwargs):
+        calls.append(name)
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": ["A cheap cup."]}
+        if name == "designer":
+            return {"agent": "designer", "images": [{"url": "https://example.com/a.png", "prompt": "beans"}]}
+        if name == "critic":
+            return {
+                "agent": "critic",
+                "verdict": {
+                    "verdict": "APPROVED",
+                    "redo": "none",
+                    "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 5},
+                    "feedback": "Ready for review.",
+                },
+            }
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post(
+        "/api/runs",
+        json={"product": "beans", "voice": "warm", "banned_words": ["cheap"], "launch_date": "2026-12-20"},
+    )
+    run = created.json()
+    while run["stage"] not in {"review", "done"}:
+        run = client.post(f"/api/runs/{run['id']}/next").json()
+
+    assert run["stage"] == "review"
+    assert run["verdict"]["verdict"] == "APPROVED"
+    assert run["blocked_word"] == "cheap"
+    refused = client.post(f"/api/runs/{run['id']}/approve")
+    assert refused.status_code == 409
+    assert run["stage"] == "review"
+    assert "pm" not in calls
+
+
+def _reach_review(client: TestClient) -> dict:
+    created = client.post(
+        "/api/runs",
+        json={"product": "beans", "voice": "warm", "image_count": 3, "launch_date": "2026-12-20"},
+    )
+    run = created.json()
+    while run["stage"] not in {"review", "done"}:
+        run = client.post(f"/api/runs/{run["id"]}/next").json()
+    return run
+
+
+def test_create_stores_one_image(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans", "image_count": 3})
+    assert created.status_code == 200
+    assert created.json()["brief"]["image_count"] == 1
+
+
+def test_send_back_returns_to_the_copywriter(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    calls = []
+
+    async def fake_call(name, _payload, **_kwargs):
+        calls.append(name)
+        if name == "strategist":
+            return {"agent": "strategist", "insights": ["morning rush"], "tone": "warm"}
+        if name == "copywriter":
+            return {"agent": "copywriter", "captions": ["Morning beans."]}
+        if name == "designer":
+            return {"agent": "designer", "images": [{"url": "https://example.com/a.png", "prompt": "beans"}]}
+        if name == "critic":
+            return {
+                "agent": "critic",
+                "verdict": {
+                    "verdict": "APPROVED",
+                    "redo": "none",
+                    "scores": {"on_brief": 5, "brand_voice": 5, "image_match": 5},
+                    "feedback": "Ready for review.",
+                },
+            }
+        raise AssertionError(name)
+
+    monkeypatch.setattr("director.loop.call_agent", fake_call)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    run = _reach_review(client)
+    before = len(calls)
+    sent = client.post(f"/api/runs/{run['id']}/send-back", json={"target": "copy", "note": " Make it quieter. "})
+    assert sent.status_code == 200
+    body = sent.json()
+    assert body["stage"] == "lane"
+    assert body["lane"] == "copy"
+    assert body["round"] == run["round"] + 1
+    assert body["feedback"] == "Make it quieter."
+    assert body["human_approved"] is False
+    assert body["verdict"] is None
+    assert len(calls) == before
+
+    stepped = client.post(f"/api/runs/{run['id']}/next")
+    assert stepped.status_code == 200
+    assert calls[-1] == "copywriter"
+
+
+def test_send_back_refuses_a_sixth_round(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans"})
+    run_id = created.json()["id"]
+    saved = json.loads((tmp_path / f"{run_id}.json").read_text())
+    saved["stage"] = "review"
+    saved["round"] = 5
+    (tmp_path / f"{run_id}.json").write_text(json.dumps(saved))
+    refused = client.post(f"/api/runs/{run_id}/send-back", json={"target": "image", "note": "One more image."})
+    assert refused.status_code == 409
+
+
+def test_vercel_runs_stay_on_the_instance_disk(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans", "image_count": 2})
+    assert created.status_code == 200
+    run_id = created.json()["id"]
+    assert created.json()["brief"]["image_count"] == 1
+    assert (tmp_path / f"{run_id}.json").is_file()
+    assert "blob.vercel-storage.com" not in created.text
+    listed = client.get("/api/runs")
+    assert [item["id"] for item in listed.json()] == [run_id]
+    missing = client.get("/api/runs/missing-run")
+    assert missing.status_code == 404
+
+
+def test_private_image_is_served_through_the_studio(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+
+    async def read(pathname: str) -> bytes:
+        assert pathname == "campaigns/beans/1-1.png"
+        return b"\x89PNG\r\nprivate"
+
+    monkeypatch.setattr("app.runs._read_image", read)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    created = client.post("/api/runs", json={"product": "beans"})
+    run_id = created.json()["id"]
+    saved = json.loads((tmp_path / f"{run_id}.json").read_text())
+    saved["stage"] = "done"
+    saved["outcome"] = "APPROVED"
+    saved["images"] = [{"pathname": "campaigns/beans/1-1.png", "prompt": "beans"}]
+    (tmp_path / f"{run_id}.json").write_text(json.dumps(saved))
+
+    fetched = client.get(f"/api/runs/{run_id}")
+    assert fetched.status_code == 200
+    image = fetched.json()["images"][0]
+    assert image["url"] == f"/api/runs/{run_id}/images/0"
+    assert "pathname" not in image
+    assert "blob.vercel-storage.com" not in fetched.text
+    picture = client.get(image["url"])
+    assert picture.status_code == 200
+    assert picture.content == b"\x89PNG\r\nprivate"
+    stranger = TestClient(app)
+    assert stranger.get(image["url"]).status_code == 401
+
+
+class MemoryRuns:
+    def __init__(self):
+        self.rows = {}
+        self.costs = {}
+        self.tick = 0
+        self._result = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def execute(self, sql, params=None):
+        text = " ".join(sql.split())
+        if text.startswith("CREATE"):
+            self._result = []
+            return self
+        if "campaign_cost" in text and text.startswith("INSERT"):
+            run_id, cost = params
+            self.costs[run_id] = cost
+            self._result = []
+            return self
+        if text.startswith("INSERT"):
+            run_id, payload = params
+            self.tick += 1
+            self.rows[run_id] = (self.tick, json.loads(payload))
+            self._result = []
+            return self
+        if "WHERE" in text:
+            row = self.rows.get(params[0])
+            self._result = [] if row is None else [(row[1],)]
+            return self
+        ordered = sorted(self.rows.values(), key=lambda item: item[0], reverse=True)
+        self._result = [(item[1],) for item in ordered]
+        return self
+
+    async def fetchone(self):
+        return self._result[0] if self._result else None
+
+    async def fetchall(self):
+        return list(self._result)
+
+
+def test_database_keeps_the_campaign_off_the_disk(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TOKEN", "test-token")
+    monkeypatch.setenv("APP_PASSCODE", "studio-pass")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr("app.runs.RUNS", tmp_path)
+    monkeypatch.setattr("app.runs._schema_ready", False)
+    memory = MemoryRuns()
+
+    async def connect():
+        return memory
+
+    monkeypatch.setattr("app.runs._connect", connect)
+    client = TestClient(app)
+    assert client.post("/api/passcode", json={"passcode": "studio-pass"}).status_code == 200
+    first = client.post("/api/runs", json={"product": "beans", "brand": "Harbor"})
+    second = client.post("/api/runs", json={"product": "tea", "brand": "Northwind"})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert list(tmp_path.glob("*.json")) == []
+    older = first.json()["id"]
+    newer = second.json()["id"]
+    assert client.get(f"/api/runs/{older}").json()["brief"]["brand"] == "Harbor"
+    cancelled = client.post(f"/api/runs/{older}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["run_status"] == "cancelled"
+    listed = client.get("/api/runs")
+    assert [item["id"] for item in listed.json()] == [older, newer]
+    assert memory.costs[older] == 0
+    assert memory.costs[newer] == 0
+    assert client.get("/api/runs/missing-run").status_code == 404
+
+===== tests/test_smoke_agents.py
+import json
+from pathlib import Path
+
+import yaml
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.smoke import AGENTS
+
+TOKEN = "test-token"
+
+
+def test_agent_cards_are_open(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    client = TestClient(app)
+    for slug, name in AGENTS:
+        response = client.get(f"/a2a/{slug}/.well-known/agent-card.json")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["name"] == name
+        interface = body["supportedInterfaces"][0]
+        assert interface["url"] == f"http://localhost:8000/a2a/{slug}"
+        assert interface["protocolBinding"] == "JSONRPC"
+        assert interface["protocolVersion"] == "1.0"
+
+
+def test_agent_post_without_token_is_401(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    client = TestClient(app)
+    for slug, _name in AGENTS:
+        response = client.post(f"/a2a/{slug}/")
+        assert response.status_code == 401
+
+
+def test_agent_post_names_itself(monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    client = TestClient(app)
+    for slug, _name in AGENTS:
+        if slug in {"copywriter", "critic", "pm", "designer", "strategist"}:
+            continue
+        response = client.post(
+            f"/a2a/{slug}/",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        assert response.status_code == 200
+        assert response.json() == {"agent": slug, "ok": True}
+
+
+def test_agents_yaml_points_at_localhost():
+    addresses = yaml.safe_load(Path("config/agents.yaml").read_text())
+    assert set(addresses) == {slug for slug, _name in AGENTS}
+    for slug, _name in AGENTS:
+        assert addresses[slug] == f"http://localhost:8000/a2a/{slug}"
+
+
+def test_vercel_allows_300_seconds():
+    config = json.loads(Path("vercel.json").read_text())
+    assert config["functions"]["app/main.py"]["maxDuration"] == 300
+
+===== tests/test_smoke.py
+def test_smoke():
+    assert True
+
+===== tests/test_strategist_graph.py
+import httpx
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+TOKEN = "test-token"
+SEARCH_KEY = "search-key"
+
+
+class FakeTavily:
+    def __init__(self, status: int, results: list | None = None):
+        self.status = status
+        self.results = results or []
+        self.calls = []
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def post(self, path, json=None):
+        self.calls.append((path, json))
+        if self.status >= 400:
+            return httpx.Response(self.status, json={"error": "down"})
+        return httpx.Response(self.status, json={"results": self.results})
+
+
+def _install(monkeypatch, fake: FakeTavily):
+    monkeypatch.setenv("AGENT_TOKEN", TOKEN)
+    monkeypatch.setenv("SEARCH_API_KEY", SEARCH_KEY)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    def client(*_args, **kwargs):
+        fake.headers = kwargs.get("headers") or {}
+        return fake
+
+    monkeypatch.setattr("agents.strategist.graph.httpx.Client", client)
+
+
+def _post():
+    return TestClient(app).post(
+        "/a2a/strategist/",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json={
+            "run_id": "run-1",
+            "brief": {
+                "brand_name": "Harbor Coffee",
+                "product": "Morning beans",
+                "audience": "People who want a slower morning",
+                "voice": "Warm",
+            },
+        },
+    )
+
+
+def test_strategist_returns_sourced_insights(monkeypatch):
+    fake = FakeTavily(
+        200,
+        [
+            {"title": "Slower mornings", "url": "https://example.com/slow"},
+            {"title": "Home brewing", "url": "https://example.com/brew"},
+            {"title": "Quiet kitchens", "url": "https://example.com/quiet"},
+            {"title": "No source", "url": ""},
+        ],
+    )
+    _install(monkeypatch, fake)
+
+    response = _post()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["tone"] == "Warm"
+    assert body.get("status") != "SEARCH_UNAVAILABLE"
+    assert body["insights"] == [
+        {"text": "Slower mornings", "url": "https://example.com/slow"},
+        {"text": "Home brewing", "url": "https://example.com/brew"},
+        {"text": "Quiet kitchens", "url": "https://example.com/quiet"},
+    ]
+    assert body["sources"] == [
+        "https://example.com/slow",
+        "https://example.com/brew",
+        "https://example.com/quiet",
+    ]
+    assert fake.calls[0][0] == "/search"
+    assert "Morning beans" in fake.calls[0][1]["query"]
+    assert fake.headers["Authorization"] == f"Bearer {SEARCH_KEY}"
+    assert SEARCH_KEY not in response.text
+
+
+def test_strategist_http_500_is_search_unavailable(monkeypatch):
+    fake = FakeTavily(500)
+    _install(monkeypatch, fake)
+
+    response = _post()
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "agent": "strategist",
+        "status": "SEARCH_UNAVAILABLE",
+        "insights": [],
+        "sources": [],
+        "tone": "",
+        "cost": 0,
+    }
+    assert SEARCH_KEY not in response.text
+
+===== vercel.json
+{
+  "functions": {
+    "app/main.py": {
+      "maxDuration": 300,
+      "includeFiles": "web/out/**"
+    }
+  }
+}
+
+===== web/app/globals.css
+:root {
+  color-scheme: light;
+  --paper: #f4f2f5;
+  --ink: #2c2433;
+  --muted: #6f6578;
+  --line: #e3dce8;
+  --plum: #6d3558;
+  --plum-soft: #f3e7ef;
+  --white: #fff;
+  --serif: Georgia, "Times New Roman", serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--paper);
+  color: var(--ink);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 2px solid #b07a9a;
+  outline-offset: 2px;
+}
+
+.shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 28px 48px;
+}
+
+.topbar {
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+
+.wordmark {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font: 800 26px/1 var(--font-display), sans-serif;
+  letter-spacing: -1.2px;
+}
+
+.wordmark span {
+  color: var(--plum);
+  margin-left: -6px;
+}
+
+.wordmark .badge {
+  width: 32px;
+  height: 32px;
+  margin-left: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--plum);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.status-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--white);
+}
+
+.status-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #b7adbe;
+  display: block;
+}
+
+.status-pill.ok {
+  color: var(--ink);
+}
+
+.status-pill.ok i {
+  background: var(--plum);
+}
+
+.hero {
+  padding: 36px 0 22px;
+  max-width: 640px;
+}
+
+.eyebrow {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+  color: var(--plum);
+}
+
+h1 {
+  margin: 0 0 12px;
+  font: 600 clamp(36px, 5vw, 52px) / 1.08 var(--font-display), sans-serif;
+  letter-spacing: -1.8px;
+}
+
+h1 em {
+  font-family: var(--serif);
+  font-weight: 400;
+  font-style: italic;
+  color: var(--plum);
+}
+
+.lede {
+  margin: 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+.gate {
+  max-width: 420px;
+  margin: 48px auto 0;
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 28px 24px;
+}
+
+.gate.wide {
+  max-width: 720px;
+}
+
+.track {
+  display: flex;
+  gap: 8px;
+  list-style: none;
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.track li {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #9a90a3;
+}
+
+.track li .mark {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin: 0 auto 8px;
+  border-radius: 50%;
+  background: #f3eef2;
+  color: #9a90a3;
+}
+
+.track li .mark svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+.track li[data-state="active"] {
+  color: var(--ink);
+}
+
+.track li[data-state="active"] .mark {
+  background: var(--plum-soft);
+  color: var(--plum);
+  box-shadow: inset 0 0 0 1.5px var(--plum);
+}
+
+.track li[data-state="done"] {
+  color: var(--plum);
+}
+
+.track li[data-state="done"] .mark {
+  background: var(--plum);
+  color: #fff;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-height: 560px;
+}
+
+form.brief,
+.side {
+  padding: 28px 24px;
+}
+
+form.brief {
+  border-right: 1px solid var(--line);
+}
+
+h2 {
+  margin: 0 0 6px;
+  font: 600 22px / 1.2 var(--font-display), sans-serif;
+  letter-spacing: -0.6px;
+}
+
+.hint {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+label {
+  display: block;
+  margin: 16px 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+input,
+select,
+textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--white);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+textarea {
+  resize: vertical;
+}
+
+form.brief textarea {
+  min-height: 72px;
+}
+
+.fields textarea {
+  min-height: 0;
+  field-sizing: content;
+  overflow: hidden;
+}
+
+input:read-only,
+textarea:read-only {
+  background: var(--plum-soft);
+  resize: none;
+}
+
+.fields + h2 {
+  margin-top: 28px;
+}
+
+.fields.row {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 18px;
+  padding: 18px 16px 16px;
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.fields.row > div:nth-child(2),
+.fields.row > div:nth-child(3) {
+  grid-column: span 3;
+}
+
+.fields.row > div:nth-child(4) {
+  grid-column: span 6;
+}
+
+.fields.row > div:nth-child(n + 5) {
+  grid-column: span 3;
+}
+
+.fields.row input,
+.fields.row textarea {
+  font-size: 14px;
+}
+
+.fields.row h2 {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.fields.row label {
+  margin: 0 0 7px;
+}
+
+.critic {
+  margin: 0;
+  padding: 18px 16px 16px;
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.critic .feedback {
+  margin-top: 0;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 88px;
+  gap: 12px;
+}
+
+button.primary,
+a.primary {
+  display: block;
+  width: 100%;
+  margin-top: 18px;
+  border: 0;
+  border-radius: 6px;
+  padding: 14px 16px;
+  background: var(--plum);
+  color: white;
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+}
+
+button.primary:hover,
+a.primary:hover {
+  background: #572846;
+}
+
+button.primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+button.ghost,
+button.quiet {
+  border: 0;
+  background: transparent;
+  color: var(--plum);
+  padding: 0;
+  font-weight: 600;
+}
+
+button.quiet {
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+button.ghost:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.actions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  margin-top: 18px;
+}
+
+.error {
+  color: #8d3b4a;
+  background: #fdf2f4;
+  border-radius: 6px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.panel {
+  background: #faf8fb;
+  min-width: 0;
+  padding: 28px 24px;
+}
+
+.panel h2 {
+  margin-top: 22px;
+}
+
+.panel h2:first-child {
+  margin-top: 0;
+}
+
+.stack,
+.scores,
+.past {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.stack a {
+  color: var(--plum);
+}
+
+.frame {
+  margin: 0;
+}
+
+.frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+.caption {
+  margin: 0;
+}
+
+.scores li,
+.past li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.past li.past-head,
+button.past-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr auto;
+  gap: 12px;
+  align-items: baseline;
+}
+
+.past-head {
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+button.past-row {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+
+.feedback {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.comments {
+  margin-top: 16px;
+}
+
+.comments summary {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.comments.agents > summary {
+  font-size: 15px;
+}
+
+.agent {
+  margin: 0 0 0 14px;
+  border-top: 1px solid var(--line);
+}
+
+.agent summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--plum);
+  font-size: 13px;
+  font-weight: 500;
+  list-style: none;
+}
+
+.agent summary::-webkit-details-marker {
+  display: none;
+}
+
+.agent summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 5px solid var(--plum);
+}
+
+.agent[open] > summary::before {
+  border-top: 5px solid var(--plum);
+  border-right: 4px solid transparent;
+  border-bottom: 0;
+  border-left: 4px solid transparent;
+}
+
+.agent summary span:first-of-type {
+  flex: 1;
+}
+
+.agent summary .count {
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: var(--plum-soft);
+  color: var(--plum);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+
+.agent .caption,
+.agent .hint,
+.agent .stack {
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.comments .hint {
+  margin: 12px 0 0;
+}
+
+.feedback span,
+.outcome {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+@media (max-width: 800px) {
+  .shell {
+    padding: 0 16px 32px;
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  form.brief {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .track {
+    overflow-x: auto;
+  }
+
+  .track li {
+    min-width: 72px;
+  }
+
+  .fields.row {
+    grid-template-columns: 1fr;
+  }
+
+  .fields.row > div:nth-child(n) {
+    grid-column: 1 / -1;
+  }
+}
+
+===== web/app/layout.tsx
+import type { Metadata } from "next";
+import { DM_Sans, Manrope } from "next/font/google";
+
+import "./globals.css";
+
+const sans = DM_Sans({ subsets: ["latin"], weight: ["400", "500", "600", "700"] });
+const display = Manrope({
+  subsets: ["latin"],
+  weight: ["500", "600", "700", "800"],
+  variable: "--font-display",
+});
+
+export const metadata: Metadata = {
+  title: "Creative Studio",
+  description: "A campaign brief for one brand.",
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body className={`${sans.className} ${display.variable}`}>{children}</body>
+    </html>
+  );
+}
+
+===== web/app/page.tsx
+"use client";
+
+import { FormEvent, useRef, useState } from "react";
+
+const blank = {
+  brand: "",
+  product: "",
+  audience: "",
+  voice: "",
+  banned_words: "",
+  launch_date: "",
+  image_count: "1",
+};
+
+const agents = [
+  { id: "strategist", label: "Strategist" },
+  { id: "copywriter", label: "Copywriter" },
+  { id: "designer", label: "Designer" },
+  { id: "critic", label: "Critic" },
+  { id: "pm", label: "Project Manager" },
+] as const;
+
+function RoleIcon({ id }: { id: (typeof agents)[number]["id"] }) {
+  const common = {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.75,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  if (id === "strategist") {
+    return (
+      <svg {...common}>
+        <circle cx="12" cy="12" r="8" />
+        <path d="M12 8.2 14.2 12 12 15.8 9.8 12Z" fill="currentColor" stroke="none" />
+        <path d="M12 4.5v1.4M12 18.1v1.4M4.5 12h1.4M18.1 12h1.4" />
+      </svg>
+    );
+  }
+  if (id === "copywriter") {
+    return (
+      <svg {...common}>
+        <path d="M14.2 5.2 18.8 9.8 9.2 19.4 4.6 19.8 5 15.2Z" />
+        <path d="M12.8 6.6 17.4 11.2" />
+      </svg>
+    );
+  }
+  if (id === "designer") {
+    return (
+      <svg {...common}>
+        <rect x="4" y="5" width="16" height="14" rx="2" />
+        <circle cx="9" cy="10" r="1.4" fill="currentColor" stroke="none" />
+        <path d="M4.5 16.2 9 12.4l3.2 2.6 2.2-1.6 5.1 3.6" />
+      </svg>
+    );
+  }
+  if (id === "critic") {
+    return (
+      <svg {...common}>
+        <path d="M12 4.8 14.2 9.2 19 9.9 15.5 13.2 16.4 18 12 15.7 7.6 18 8.5 13.2 5 9.9 9.8 9.2Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <rect x="6" y="4" width="12" height="16" rx="2" />
+      <path d="M9 4.5h6V7H9Z" />
+      <path d="M9 11h6M9 14.5h4" />
+    </svg>
+  );
+}
+
+type Brief = {
+  brand_name?: string;
+  brand?: string;
+  product?: string;
+  audience?: string;
+  voice?: string;
+  banned_words?: string[] | string;
+  launch_date?: string;
+  image_count?: number;
+};
+
+type Run = {
+  id: string;
+  round: number;
+  stage: string;
+  lane: string;
+  lane_index: number;
+  skip_images: boolean;
+  outcome: string | null;
+  run_status: string;
+  feedback: string;
+  verdict: {
+    verdict?: string;
+    redo?: string;
+    feedback?: string;
+    scores?: { on_brief?: number; brand_voice?: number; image_match?: number };
+  } | null;
+  steps: {
+    round: number;
+    agent: string;
+    verdict: string;
+    reply?: {
+      verdict?: {
+        verdict?: string;
+        redo?: string;
+        feedback?: string;
+        scores?: { on_brief?: number; brand_voice?: number; image_match?: number };
+      };
+      insights?: Array<string | { text?: string; url?: string }>;
+      captions?: string[];
+      images?: { url?: string; prompt?: string }[];
+      timeline?: { task?: string; owner?: string; due?: string }[];
+      tone?: string;
+    };
+  }[];
+  brief?: Brief;
+  insights?: Array<string | { text?: string; url?: string }>;
+  captions?: string[];
+  images?: { url?: string; prompt?: string }[];
+  notion_page_url?: string;
+  cost?: number | null;
+  blocked_word?: string | null;
+  critic_comments?: {
+    copywriter?: { round: number; verdict?: string; feedback: string }[];
+    designer?: { round: number; verdict?: string; feedback: string }[];
+  };
+};
+
+type FormValues = typeof blank;
+
+function nextAgent(run: Run): string | null {
+  if (run.run_status === "cancelled" || run.stage === "done" || run.stage === "review") {
+    return null;
+  }
+  if (run.stage === "strategist") return "strategist";
+  if (run.stage === "critic") return "critic";
+  if (run.stage === "pm") return "pm";
+  let names = run.lane === "image" ? ["designer"] : run.lane === "both" ? ["copywriter", "designer"] : ["copywriter"];
+  if (run.skip_images) names = names.filter((name) => name !== "designer");
+  return names[run.lane_index] ?? null;
+}
+
+function latest(run: { steps: Run["steps"] }, agent: string) {
+  return [...(run.steps || [])].reverse().find((step) => step.agent === agent);
+}
+
+function brandOf(run: Run) {
+  return run.brief?.brand_name || run.brief?.brand || run.brief?.product || "Untitled";
+}
+
+function canApprove(run: Run) {
+  return (
+    run.stage === "review" &&
+    run.verdict?.verdict === "APPROVED" &&
+    run.verdict?.redo === "none" &&
+    run.outcome !== "IMAGES_MISSING" &&
+    run.outcome !== "MAX_REVISIONS_REACHED" &&
+    run.run_status !== "cancelled" &&
+    !run.blocked_word
+  );
+}
+
+function noteRoles(run: Run, steps: Run["steps"], index: number, redo: string | undefined) {
+  const earlier = steps.slice(0, index);
+  const saw = (agent: string) => earlier.some((item) => item.agent === agent);
+  const roles: string[] = [];
+  if (saw("copywriter") || redo === "copy" || redo === "both") roles.push("Copywriter");
+  if (!run.skip_images && (saw("designer") || redo === "image" || redo === "both")) roles.push("Designer");
+  return roles;
+}
+
+function AgentInfo({ run }: { run: Run }) {
+  const steps = run.steps || [];
+  const criticSteps = steps.filter((step) => step.agent === "critic");
+  const fallback = criticSteps.length === 0 && run.feedback?.trim() ? run.feedback.trim() : "";
+  return (
+    <details className="comments agents">
+      <summary>Agents ({agents.length})</summary>
+      {agents.map((agent) => {
+        const own = steps.filter((step) => step.agent === agent.id);
+        const count = agent.id === "critic" && fallback ? 1 : own.length;
+        return (
+          <details key={agent.id} className="agent">
+            <summary>
+              <span>{agent.label}</span>
+              {count ? <span className="count">{count}</span> : null}
+            </summary>
+            {agent.id === "critic" && fallback ? (
+              <p className="caption">
+                Round {run.round}. {fallback}
+              </p>
+            ) : own.length ? (
+              own.map((step, index) => (
+                <div key={`${agent.id}-${step.round}-${index}`}>
+                  <AgentStep
+                    run={run}
+                    agentId={agent.id}
+                    step={step}
+                    roles={agent.id === "critic" ? noteRoles(run, steps, steps.indexOf(step), step.reply?.verdict?.redo) : []}
+                  />
+                </div>
+              ))
+            ) : (
+              <p className="hint">None yet.</p>
+            )}
+          </details>
+        );
+      })}
+    </details>
+  );
+}
+
+function AgentStep({
+  run,
+  agentId,
+  step,
+  roles,
+}: {
+  run: Run;
+  agentId: string;
+  step: Run["steps"][number];
+  roles: string[];
+}) {
+  const reply = step.reply;
+  if (agentId === "strategist") {
+    const insights = reply?.insights || [];
+    return (
+      <>
+        {reply?.tone ? <p className="caption">Round {step.round}. Tone: {reply.tone}</p> : null}
+        {insights.length ? (
+          <ul className="stack">
+            {insights.map((insight, index) => {
+              const item = trendOf(insight);
+              return (
+                <li key={`${step.round}-${index}`}>
+                  {item.url ? <a href={item.url}>{item.text}</a> : item.text}
+                </li>
+              );
+            })}
+          </ul>
+        ) : reply?.tone ? null : (
+          <p className="hint">Round {step.round}. None yet.</p>
+        )}
+      </>
+    );
+  }
+  if (agentId === "copywriter") {
+    const captions = reply?.captions || [];
+    if (!captions.length) return <p className="hint">Round {step.round}. None yet.</p>;
+    return (
+      <ul className="stack">
+        {captions.map((caption) => (
+          <li key={caption}>
+            <p className="caption">Round {step.round}. {caption}</p>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  if (agentId === "designer") {
+    const count = reply?.images?.length || 0;
+    return (
+      <p className="caption">
+        Round {step.round}. {count === 1 ? "1 image." : `${count} images.`}
+      </p>
+    );
+  }
+  if (agentId === "critic") {
+    const verdict = reply?.verdict;
+    const feedback = verdict?.feedback?.trim() || (run.feedback?.trim() ?? "");
+    const scores = verdict?.scores;
+    const scoreLine = scores
+      ? ` On brief ${scores.on_brief ?? "—"}. Brand voice ${scores.brand_voice ?? "—"}. Image match ${scores.image_match ?? "—"}.`
+      : "";
+    return (
+      <>
+        {roles.length ? <p className="hint">{roles.join(", ")}</p> : null}
+        <p className="caption">
+          Round {step.round}. {verdict?.verdict || step.verdict || "No verdict."}
+          {feedback ? ` ${feedback}` : ""}
+          {scoreLine}
+        </p>
+      </>
+    );
+  }
+  const tasks = reply?.timeline || [];
+  if (!tasks.length) return <p className="hint">Round {step.round}. None yet.</p>;
+  return (
+    <ul className="stack">
+      {tasks.map((task, index) => (
+        <li key={`${step.round}-${index}`}>
+          <p className="caption">
+            Round {step.round}. {task.task || "Task"}
+            {task.owner ? `. ${task.owner}` : ""}
+            {task.due ? `. ${task.due}` : ""}
+          </p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function resultLine(run: Run) {
+  if (run.run_status === "cancelled") return "cancelled";
+  return run.verdict?.verdict || run.outcome || "None yet.";
+}
+
+function CampaignImage({ run }: { run: Run }) {
+  if (!run.images || !run.images.length) return <p className="hint">None yet.</p>;
+  return (
+    <ul className="stack">
+      {run.images.map((image) => (
+        <li key={image.url || image.prompt}>
+          <figure className="frame">
+            {image.url ? <img src={image.url} alt={image.prompt || "Campaign image"} /> : null}
+          </figure>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function costOf(run: Run) {
+  const cost = run.cost;
+  if (typeof cost !== "number" || !(cost > 0)) return "—";
+  const digits = cost >= 0.01 ? 2 : 4;
+  return `$${cost.toFixed(digits)} est.`;
+}
+
+function trendOf(trend: string | { text?: string; url?: string }) {
+  if (typeof trend === "string") return { text: trend, url: "" };
+  return { text: trend.text || trend.url || "", url: trend.url || "" };
+}
+
+function LockedField({ id, label, value, type = "text" }: { id: string; label: string; value: string; type?: string }) {
+  return (
+    <div>
+      <label htmlFor={id}>{label}</label>
+      {type === "textarea" ? (
+        <textarea id={id} value={value} rows={1} readOnly />
+      ) : (
+        <input id={id} type={type} value={value} readOnly />
+      )}
+    </div>
+  );
+}
+
+function ReadOnlyBrief({ values, horizontal = false }: { values: FormValues; horizontal?: boolean }) {
+  const fields = [
+    ["ro-brand", "Brand", values.brand],
+    ["ro-product", "Product", values.product],
+    ["ro-audience", "Audience", values.audience, "textarea"],
+    ["ro-voice", "Voice", values.voice],
+    ["ro-banned", "Banned words", values.banned_words],
+    ["ro-launch", "Launch date", values.launch_date, "date"],
+    ["ro-images", "Images", values.image_count],
+  ] as const;
+  const cells = fields.map(([id, label, value, type]) => (
+    <LockedField key={id} id={id} label={label} value={value} type={type} />
+  ));
+  return (
+    <div className={horizontal ? "fields row" : "fields"}>
+      <h2>Brief</h2>
+      {horizontal ? cells : (
+        <>
+          {cells.slice(0, 5)}
+          <div className="pair">{cells.slice(5)}</div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function formFromRun(run: Run): FormValues {
+  const brief = run.brief || {};
+  const banned = brief.banned_words;
+  return {
+    brand: brief.brand_name || brief.brand || "",
+    product: brief.product || "",
+    audience: brief.audience || "",
+    voice: brief.voice || "",
+    banned_words: Array.isArray(banned) ? banned.join(", ") : String(banned || ""),
+    launch_date: brief.launch_date || "",
+    image_count: String(brief.image_count || 1),
+  };
+}
+
+export default function HomePage() {
+  const [screen, setScreen] = useState<"passcode" | "form" | "progress" | "review" | "results" | "past">("passcode");
+  const [passcode, setPasscode] = useState("");
+  const [error, setError] = useState("");
+  const [run, setRun] = useState<Run | null>(null);
+  const [past, setPast] = useState<Run[]>([]);
+  const [working, setWorking] = useState<string | null>(null);
+  const [copied, setCopied] = useState<number | null>(null);
+  const [form, setForm] = useState<FormValues>(blank);
+  const [cancelling, setCancelling] = useState(false);
+  const [note, setNote] = useState("");
+  const stopRef = useRef(false);
+  const runIdRef = useRef<string | null>(null);
+
+  async function submitPasscode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const response = await fetch("/api/passcode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passcode }),
+    });
+    if (!response.ok) {
+      setError("That passcode was refused.");
+      return;
+    }
+    setScreen("form");
+  }
+
+  function updateForm(name: keyof FormValues, value: string) {
+    setForm((current) => ({ ...current, [name]: value }));
+  }
+
+  async function startRun(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const banned = form.banned_words
+      .split(",")
+      .map((word) => word.trim())
+      .filter(Boolean);
+    const brief = {
+      brand_name: form.brand,
+      product: form.product,
+      audience: form.audience,
+      voice: form.voice,
+      banned_words: banned,
+      launch_date: form.launch_date,
+      image_count: 1,
+    };
+    stopRef.current = false;
+    runIdRef.current = null;
+    setCancelling(false);
+    setRun(null);
+    setScreen("progress");
+    setWorking(null);
+    const created = await fetch("/api/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(brief),
+    });
+    if (!created.ok) {
+      setScreen("form");
+      setError("The run could not start.");
+      return;
+    }
+    let current = (await created.json()) as Run;
+    runIdRef.current = current.id;
+    setRun(current);
+    while (current.stage !== "done" && current.stage !== "review" && current.run_status !== "cancelled" && !stopRef.current) {
+      const agent = nextAgent(current);
+      setWorking(agent);
+      const response = await fetch(`/api/runs/${current.id}/next`, { method: "POST" });
+      if (stopRef.current) break;
+      if (!response.ok) {
+        setWorking(null);
+        setError("The run could not continue.");
+        return;
+      }
+      current = (await response.json()) as Run;
+      setRun(current);
+      setWorking(nextAgent(current));
+    }
+    if (stopRef.current) {
+      const cancelled = await fetch(`/api/runs/${current.id}/cancel`, { method: "POST" });
+      if (cancelled.ok) {
+        current = (await cancelled.json()) as Run;
+        setRun(current);
+      }
+    }
+    setWorking(null);
+    setCancelling(false);
+    setCopied(null);
+    setScreen(current.run_status === "cancelled" ? "results" : current.stage === "review" ? "review" : "results");
+  }
+
+  async function approveRun() {
+    if (!run || !canApprove(run)) return;
+    setError("");
+    setScreen("progress");
+    const accepted = await fetch(`/api/runs/${run.id}/approve`, { method: "POST" });
+    if (!accepted.ok) {
+      setScreen("review");
+      setError("The run could not be approved.");
+      return;
+    }
+    let current = (await accepted.json()) as Run;
+    setRun(current);
+    while (current.stage !== "done" && current.run_status !== "cancelled") {
+      setWorking(nextAgent(current));
+      const response = await fetch(`/api/runs/${current.id}/next`, { method: "POST" });
+      if (!response.ok) {
+        setWorking(null);
+        setError("The run could not continue.");
+        return;
+      }
+      current = (await response.json()) as Run;
+      setRun(current);
+    }
+    setWorking(null);
+    setScreen("results");
+  }
+
+  async function continueRun(current: Run) {
+    stopRef.current = false;
+    runIdRef.current = current.id;
+    setRun(current);
+    while (current.stage !== "done" && current.stage !== "review" && current.run_status !== "cancelled" && !stopRef.current) {
+      setWorking(nextAgent(current));
+      const response = await fetch(`/api/runs/${current.id}/next`, { method: "POST" });
+      if (stopRef.current) break;
+      if (!response.ok) {
+        setWorking(null);
+        setError("The run could not continue.");
+        return;
+      }
+      current = (await response.json()) as Run;
+      setRun(current);
+    }
+    setWorking(null);
+    setCancelling(false);
+    setScreen(current.run_status === "cancelled" ? "results" : current.stage === "review" ? "review" : "results");
+  }
+
+  async function sendBack(target: "copy" | "image") {
+    if (!run || !note.trim()) return;
+    setError("");
+    setScreen("progress");
+    const accepted = await fetch(`/api/runs/${run.id}/send-back`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target, note }),
+    });
+    if (!accepted.ok) {
+      setScreen("review");
+      setError("The run could not be sent back.");
+      return;
+    }
+    setNote("");
+    await continueRun((await accepted.json()) as Run);
+  }
+
+  async function openPast() {
+    setError("");
+    const response = await fetch("/api/runs");
+    if (!response.ok) {
+      setError("The runs could not be loaded.");
+      return;
+    }
+    setPast((await response.json()) as Run[]);
+    setScreen("past");
+  }
+
+  function openRun(chosen: Run) {
+    setRun(chosen);
+    setCopied(null);
+    setError("");
+    setScreen(chosen.stage === "review" ? "review" : "results");
+  }
+
+  async function cancelRun() {
+    const runId = runIdRef.current;
+    if (!runId || stopRef.current) return;
+    stopRef.current = true;
+    setCancelling(true);
+    setError("");
+    const response = await fetch(`/api/runs/${runId}/cancel`, { method: "POST" });
+    if (!response.ok) {
+      stopRef.current = false;
+      setCancelling(false);
+      setError("The run could not be cancelled.");
+      return;
+    }
+    setRun((await response.json()) as Run);
+    setScreen((current) => (current === "review" ? "results" : current));
+  }
+
+  function editRun() {
+    if (!run) return;
+    setForm(formFromRun(run));
+    setError("");
+    setScreen("form");
+  }
+
+  function copyCaption(text: string, index: number) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    const copiedText = document.execCommand("copy");
+    area.remove();
+    if (copiedText) {
+      setError("");
+      setCopied(index);
+      return;
+    }
+    navigator.clipboard.writeText(text).then(
+      () => {
+        setError("");
+        setCopied(index);
+      },
+      () => setError("The caption could not be copied."),
+    );
+  }
+
+  const view = run ?? {
+    round: 1,
+    outcome: null,
+    run_status: "running",
+    verdict: null,
+    feedback: "",
+    steps: [],
+  };
+  const scores = run?.verdict?.scores;
+  const pill =
+    screen === "passcode"
+      ? { text: "Locked", ok: false }
+      : screen === "progress"
+        ? { text: cancelling ? "Cancelling" : "Running", ok: !cancelling }
+        : screen === "review"
+          ? { text: "Review", ok: true }
+          : screen === "results"
+          ? run?.run_status === "cancelled"
+            ? { text: "cancelled", ok: false }
+            : { text: run?.outcome || "Done", ok: run?.outcome === "APPROVED" }
+          : screen === "past"
+            ? { text: "Archive", ok: false }
+            : { text: "Ready", ok: true };
+
+  function trackState(agentId: string) {
+    if (screen === "results") return "done";
+    const step = latest(view, agentId);
+    if (working === agentId) return "active";
+    if (step) return "done";
+    return "waiting";
+  }
+
+  const track = (
+    <ol className="track">
+      {agents.map((agent) => (
+        <li key={agent.id} data-state={trackState(agent.id)}>
+          <span className="mark">
+            <RoleIcon id={agent.id} />
+          </span>
+          {agent.label}
+        </li>
+      ))}
+    </ol>
+  );
+
+  return (
+    <main className="shell">
+      <header className="topbar">
+        <p className="wordmark">
+          <span className="badge">C</span>
+          Creative<span>Studio</span>
+        </p>
+        <p className={`status-pill${pill.ok ? " ok" : ""}`}>
+          <i />
+          {pill.text}
+        </p>
+      </header>
+      {screen === "passcode" ? (
+        <form className="gate" onSubmit={submitPasscode}>
+          <p className="eyebrow">Passcode</p>
+          <h1>
+            Enter the <em>passcode</em>
+          </h1>
+          <p className="lede">The studio stays closed until this matches.</p>
+          <label htmlFor="passcode">Passcode</label>
+          <input
+            id="passcode"
+            name="passcode"
+            type="password"
+            autoComplete="current-password"
+            value={passcode}
+            onChange={(event) => setPasscode(event.target.value)}
+            required
+          />
+          {error ? (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <button className="primary" type="submit">
+            Continue
+          </button>
+        </form>
+      ) : null}
+      {screen === "form" ? (
+        <>
+          <section className="hero">
+            <p className="eyebrow">New campaign</p>
+            <h1>
+              One brief, one <em>brand</em>
+            </h1>
+            <p className="lede">Trends, captions, and an image, then a page in Notion.</p>
+          </section>
+          <div className="workspace">
+            <form className="brief" onSubmit={startRun}>
+              <h2>Brief</h2>
+              <p className="hint">The agents use every field you fill in.</p>
+              <label htmlFor="brand">Brand</label>
+              <input id="brand" name="brand" value={form.brand} onChange={(event) => updateForm("brand", event.target.value)} />
+              <label htmlFor="product">Product</label>
+              <input id="product" name="product" value={form.product} onChange={(event) => updateForm("product", event.target.value)} />
+              <label htmlFor="audience">Audience</label>
+              <textarea id="audience" name="audience" rows={3} value={form.audience} onChange={(event) => updateForm("audience", event.target.value)} />
+              <label htmlFor="voice">Voice</label>
+              <input id="voice" name="voice" value={form.voice} onChange={(event) => updateForm("voice", event.target.value)} />
+              <label htmlFor="banned_words">Banned words</label>
+              <input
+                id="banned_words"
+                name="banned_words"
+                value={form.banned_words}
+                onChange={(event) => updateForm("banned_words", event.target.value)}
+              />
+              <div className="pair">
+                <div>
+                  <label htmlFor="launch_date">Launch date</label>
+                  <input
+                    id="launch_date"
+                    name="launch_date"
+                    type="date"
+                    value={form.launch_date}
+                    onChange={(event) => updateForm("launch_date", event.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="image_count">Images</label>
+                  <input id="image_count" name="image_count" value="1" readOnly />
+                </div>
+              </div>
+              {error ? (
+                <p className="error" role="alert">
+                  {error}
+                </p>
+              ) : null}
+              <button className="primary" type="submit">
+                Start
+              </button>
+              <div className="actions">
+                <button className="ghost" type="button" onClick={openPast}>
+                  Past runs
+                </button>
+              </div>
+            </form>
+            <section className="panel">
+              <h2>Campaign</h2>
+              <p className="hint">The image, captions, and trends show up here when the run finishes.</p>
+            </section>
+          </div>
+        </>
+      ) : null}
+      {screen === "progress" ? (
+        <>
+          <section className="hero">
+            <p className="eyebrow">In progress</p>
+            <h1>
+              Round <em>{view.round}</em>
+            </h1>
+            <p className="lede">Each step lights up when that agent is working.</p>
+          </section>
+          {track}
+          {run ? <ReadOnlyBrief values={formFromRun(run)} horizontal /> : null}
+          <section className="critic">
+            {error ? (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            ) : null}
+            {run ? <AgentInfo run={run} /> : <p className="feedback"><span>Agents</span>None yet.</p>}
+            {view.outcome ? <p className="outcome">{view.outcome}</p> : null}
+            {view.run_status === "cancelled" ? <p className="outcome">cancelled</p> : null}
+            {run ? (
+              <div className="actions">
+                <button className="ghost" type="button" onClick={cancelRun} disabled={cancelling}>
+                  {cancelling ? "Cancelling" : "Cancel"}
+                </button>
+              </div>
+            ) : null}
+          </section>
+        </>
+      ) : null}
+      {screen === "review" && run ? (
+        <>
+          <section className="hero">
+            <p className="eyebrow">Review</p>
+            <h1>{brandOf(run)}</h1>
+            <p className="lede">
+              {run.blocked_word
+                ? `A caption contains the banned word ${run.blocked_word}.`
+                : canApprove(run)
+                  ? "The critic approved this run. Approve it to create the Notion page."
+                  : run.verdict?.feedback || run.outcome || "The critic has not approved this run."}
+            </p>
+          </section>
+          {track}
+          <section className="critic">
+            {error ? (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            ) : null}
+            {scores ? (
+              <ul className="scores">
+                <li>
+                  <span>On brief</span>
+                  <span>{scores.on_brief}</span>
+                </li>
+                <li>
+                  <span>Brand voice</span>
+                  <span>{scores.brand_voice}</span>
+                </li>
+                <li>
+                  <span>Image match</span>
+                  <span>{scores.image_match}</span>
+                </li>
+              </ul>
+            ) : null}
+            <AgentInfo run={run} />
+            <h2>Image</h2>
+            <CampaignImage run={run} />
+            <ul className="stack">
+              {(run.captions || []).map((caption) => (
+                <li key={caption}>
+                  <p className="caption">{caption}</p>
+                </li>
+              ))}
+            </ul>
+            {canApprove(run) ? (
+              <button className="primary" type="button" onClick={approveRun}>
+                Approve
+              </button>
+            ) : null}
+            {run.run_status !== "cancelled" && run.round < 5 ? (
+              <>
+                <label htmlFor="send-note">Note</label>
+                <textarea id="send-note" rows={3} value={note} onChange={(event) => setNote(event.target.value)} />
+                <div className="actions">
+                  <button className="ghost" type="button" onClick={() => sendBack("copy")} disabled={!note.trim()}>
+                    Send to copywriter
+                  </button>
+                  {run.skip_images ? null : (
+                    <button className="ghost" type="button" onClick={() => sendBack("image")} disabled={!note.trim()}>
+                      Send to designer
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : null}
+            <div className="actions">
+              <button className="ghost" type="button" onClick={editRun}>
+                Edit and rerun
+              </button>
+              <button className="ghost" type="button" onClick={cancelRun} disabled={cancelling}>
+                {cancelling ? "Cancelling" : "Cancel"}
+              </button>
+            </div>
+          </section>
+        </>
+      ) : null}
+      {screen === "results" && run ? (
+        <>
+          <section className="hero">
+            <p className="eyebrow">Campaign</p>
+            <h1>{brandOf(run)}</h1>
+            <p className="lede">{resultLine(run)}</p>
+          </section>
+          {track}
+          <div className="workspace">
+            <section className="side">
+              <ReadOnlyBrief values={formFromRun(run)} />
+              <h2>Verdict</h2>
+              {error ? (
+                <p className="error" role="alert">
+                  {error}
+                </p>
+              ) : null}
+              {scores ? (
+                <ul className="scores">
+                  <li>
+                    <span>On brief</span>
+                    <span>{scores.on_brief}</span>
+                  </li>
+                  <li>
+                    <span>Brand voice</span>
+                    <span>{scores.brand_voice}</span>
+                  </li>
+                  <li>
+                    <span>Image match</span>
+                    <span>{scores.image_match}</span>
+                  </li>
+                </ul>
+              ) : null}
+              <AgentInfo run={run} />
+              {run.notion_page_url ? (
+                <a className="primary" href={run.notion_page_url}>
+                  Open in Notion
+                </a>
+              ) : (
+                <button className="primary" type="button" disabled>
+                  Open in Notion
+                </button>
+              )}
+              <div className="actions">
+                <button className="ghost" type="button" onClick={editRun}>
+                  Edit and rerun
+                </button>
+                <button className="ghost" type="button" onClick={openPast}>
+                  Past runs
+                </button>
+              </div>
+            </section>
+            <section className="panel">
+              <h2>Image</h2>
+              <CampaignImage run={run} />
+              <h2>Captions</h2>
+              <ul className="stack">
+                {(run.captions || []).map((caption, index) => (
+                  <li key={caption}>
+                    <p className="caption">{caption}</p>
+                    <button className="quiet" type="button" onClick={() => copyCaption(caption, index)}>
+                      {copied === index ? "Copied" : "Copy"}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <h2>Trends</h2>
+              {run.insights && run.insights.length ? (
+                <ul className="stack">
+                  {run.insights.map((trend, index) => {
+                    const item = trendOf(trend);
+                    return (
+                      <li key={`${index}-${item.url || item.text}`}>
+                        {item.url ? <a href={item.url}>{item.text}</a> : item.text}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="hint">None yet.</p>
+              )}
+            </section>
+          </div>
+        </>
+      ) : null}
+      {screen === "past" ? (
+        <section className="gate wide">
+          <p className="eyebrow">Archive</p>
+          <h1>Past runs</h1>
+          <div className="actions">
+            <button className="ghost" type="button" onClick={() => { setForm(blank); setScreen("form"); }}>
+              New campaign
+            </button>
+          </div>
+          {error ? (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          {past.length ? (
+            <ul className="past">
+              <li className="past-head" aria-hidden="true">
+                <span>Brand</span>
+                <span>Result</span>
+                <span>Estimate</span>
+              </li>
+              {past.map((item) => (
+                <li key={item.id}>
+                  <button className="past-row" type="button" onClick={() => openRun(item)}>
+                    <span>{brandOf(item)}</span>
+                    <span>{item.run_status === "cancelled" ? "cancelled" : item.outcome || "—"}</span>
+                    <span>{costOf(item)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="hint">No runs yet.</p>
+          )}
+        </section>
+      ) : null}
+    </main>
+  );
+}
+
+===== web/next-env.d.ts
+/// <reference types="next" />
+/// <reference types="next/image-types/global" />
+/// <reference path="./.next/types/routes.d.ts" />
+
+// NOTE: This file should not be edited
+// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.
+
+===== web/next.config.ts
+import path from "path";
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  output: "export",
+  outputFileTracingRoot: path.join(__dirname),
+};
+
+export default nextConfig;
+
+===== web/package.json
+{
+  "name": "web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build"
+  },
+  "dependencies": {
+    "next": "^15.5.7",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "typescript": "^5.9.0"
+  }
+}
+

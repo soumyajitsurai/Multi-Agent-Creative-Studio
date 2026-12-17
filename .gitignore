@@ -1,0 +1,12 @@
+.env
+.env.local
+.venv/
+.inspect-venv/
+.vercel/
+.data/
+__pycache__/
+.pytest_cache/
+node_modules/
+web/out/
+web/.next/
+.DS_Store

@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-01-harbor-coffee",
+  "brand_name": "Harbor Coffee",
+  "product": "Cold brew",
+  "audience": "People who want a slower weekday morning",
+  "voice": "Warm",
+  "banned_words": ["cheap", "rush"],
+  "launch_date": "2026-12-20",
+  "image_count": 1
+}

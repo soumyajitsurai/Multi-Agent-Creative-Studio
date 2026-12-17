@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-12-low-tide",
+  "brand_name": "Low Tide Soap",
+  "product": "Sea-salt bar",
+  "audience": "People who want a short shower routine",
+  "voice": "Clean",
+  "banned_words": ["clinical", "anti-aging"],
+  "launch_date": "2026-03-30",
+  "image_count": 1
+}

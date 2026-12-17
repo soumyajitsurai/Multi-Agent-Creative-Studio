@@ -1,0 +1,25 @@
+---
+description: Vibe-coding guides are small prompts the user runs one at a time
+alwaysApply: true
+---
+
+# Vibe-coding prompts
+
+When writing a vibe-coding guide, practice script, or build prompts, use the format in `Creative Studio practice prompts.md`.
+
+- Number every prompt. One prompt does one job.
+- The user pastes and runs one prompt, then stops. Do not combine steps.
+- Put the check outside the prompt. It is a command or a thing the user looks at.
+- Do not run the prompts unless the user asks to run that single step.
+- The user types secrets. Prompts use setting names only.
+- Library calls go in a short notes file. Prompts point at it. They do not send the user off to research packages.
+
+Example:
+
+## 1. Health route
+
+Add app/main.py with a FastAPI app named app.
+GET /health returns {"status": "ok"}.
+Do nothing else.
+
+Check: open /health and see {"status": "ok"}.

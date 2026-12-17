@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-20-corner-slice",
+  "brand_name": "Corner Slice",
+  "product": "Weeknight cheese pizza",
+  "audience": "Families who order on a Tuesday",
+  "voice": "Easy",
+  "banned_words": ["gourmet", "authentic"],
+  "launch_date": "2026-09-08",
+  "image_count": 1
+}

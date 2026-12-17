@@ -1,0 +1,5 @@
+strategist: http://localhost:8000/a2a/strategist
+copywriter: http://localhost:8000/a2a/copywriter
+designer: http://localhost:8000/a2a/designer
+critic: http://localhost:8000/a2a/critic
+pm: http://localhost:8000/a2a/pm

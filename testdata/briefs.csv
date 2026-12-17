@@ -1,0 +1,21 @@
+file,run_id,brand_name,product,audience,voice,banned_words,launch_date,image_count
+01-harbor-coffee.json,brief-01-harbor-coffee,Harbor Coffee,Cold brew,People who want a slower weekday morning,Warm,"cheap, rush",2026-12-20,1
+02-northwind-tea.json,brief-02-northwind-tea,Northwind Tea,Smoked earl grey,Readers who make one careful cup at night,Quiet,"detox, miracle",2027-01-06,1
+03-rivermark-cola.json,brief-03-rivermark-cola,Rivermark Cola,Cane-sugar cola,Friends sharing a picnic by the river,Bright,"diet, classic",2026-07-04,2
+04-lumen-bakery.json,brief-04-lumen-bakery,Lumen Bakery,Morning cardamom bun,Neighbors who stop in before work,Friendly,"guilt-free, skinny",2026-11-02,1
+05-keel-and-co.json,brief-05-keel-and-co,Keel & Co,Waxed field jacket,People who walk to work in wet weather,Plain,"luxury, exclusive",2026-10-12,1
+06-paper-lantern.json,brief-06-paper-lantern,Paper Lantern Books,Staff picks shelf,Readers looking for one good paperback,Curious,"must-read, bestseller",2026-09-15,1
+07-salt-route.json,brief-07-salt-route,Salt Route,Chili crisp,Home cooks who want heat without a recipe,Direct,"authentic, gourmet",2026-08-18,3
+08-greenroom.json,brief-08-greenroom,Greenroom,Desktop pothos,Apartment renters with one sunny window,Calm,"air-purifying, easy",2026-04-22,1
+09-mile-marker.json,brief-09-mile-marker,Mile Marker,Daily trainer,People training for a first 10K,Steady,"elite, pain-free",2026-05-04,2
+10-orchard-house.json,brief-10-orchard-house,Orchard House,Weekend stay,Couples leaving the city for two nights,Unhurried,"luxury, bucket-list",2026-06-12,1
+11-woolly.json,brief-11-woolly,Woolly,Recycled wool dog bed,People whose dog sleeps in the living room,Kind,"luxury, indestructible",2026-11-20,1
+12-low-tide.json,brief-12-low-tide,Low Tide Soap,Sea-salt bar,People who want a short shower routine,Clean,"clinical, anti-aging",2026-03-30,1
+13-spoke-room.json,brief-13-spoke-room,Spoke Room,City bicycle service,Riders who commute on the same bike all year,Practical,"pro, ultimate",2026-04-06,2
+14-side-a.json,brief-14-side-a,Side A Records,Used jazz bin,Listeners who still buy one record at a time,Knowing,"rare, investment",2026-02-14,1
+15-cinder-chocolate.json,brief-15-cinder-chocolate,Cinder,70 percent dark bar,People who eat one square after dinner,Warm,"guilt-free, superfood",2026-12-01,1
+16-inkwell.json,brief-16-inkwell,Inkwell,Pocket notebook,Students who take notes by hand,Spare,"productivity, hack",2026-08-24,3
+17-sunday-lot.json,brief-17-sunday-lot,Sunday Lot,Weekly produce box,Households cooking from what is in season,Neighborly,"organic, superfood",2026-05-18,1
+18-hearth-candle.json,brief-18-hearth-candle,Hearth,Cedarwood candle,People lighting one candle after the dishes,Soft,"aromatherapy, cure",2026-11-28,1
+19-clearline.json,brief-19-clearline,Clearline,Packable rain shell,Commuters caught in a sudden shower,Crisp,"waterproof-forever, luxury",2026-03-16,2
+20-corner-slice.json,brief-20-corner-slice,Corner Slice,Weeknight cheese pizza,Families who order on a Tuesday,Easy,"gourmet, authentic",2026-09-08,1

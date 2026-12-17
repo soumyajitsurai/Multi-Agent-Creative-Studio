@@ -1,0 +1,10 @@
+{
+  "run_id": "brief-04-lumen-bakery",
+  "brand_name": "Lumen Bakery",
+  "product": "Morning cardamom bun",
+  "audience": "Neighbors who stop in before work",
+  "voice": "Friendly",
+  "banned_words": ["guilt-free", "skinny"],
+  "launch_date": "2026-11-02",
+  "image_count": 1
+}

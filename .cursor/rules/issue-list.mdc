@@ -1,0 +1,15 @@
+---
+description: Update the issue list after every fix
+alwaysApply: true
+---
+
+# Issue list
+
+After you fix a bug or a failed run, update both lists in the same turn:
+
+- `docs/issues.md`
+- `/Users/soumyajitsurai/.cursor/projects/Users-soumyajitsurai-Creative-Studio/canvases/issue-list.canvas.tsx`
+
+Add one row under Fixes applied: the issue, what broke, and the fix. Move it out of Still open when it is fixed. Update the fixed and still-open counts in both files so they match.
+
+Leave a problem under Still open when the run can still hit it.
